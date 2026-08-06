@@ -17,6 +17,7 @@ namespace slash_DTP
         public int chunkSize = 128;              // scales x linear (pow2)
         public float alphaThreshold = 0.1f;
         public float simplifyTolerance = 1f;
+        [Range(1, 32)] public int maxColliderPaths = 8;
 
         [Header("Destruction")]
         public float eraseRadius = 0.3f;
@@ -41,6 +42,7 @@ namespace slash_DTP
         public bool enableImpactWelding = true;
         public bool destroyOffscreenChunks = false;
         public int minimumPhysicsPixels = 500;   // scales x area
+        [Range(0, 128)] public int initialIslandPoolSize = 12;
 
         [Header("Impact & Welding")]
         public float minMergeVelocity = 5f;
