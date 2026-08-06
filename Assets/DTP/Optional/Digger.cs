@@ -98,9 +98,8 @@ namespace slash_DTP
             if (hit != null) _strokeTarget = hit;
             DestructibleTerrain target = _strokeTarget != null ? _strokeTarget : terrain;
 
-            if (target != null && target.canDig)
+            if (target != null && target.TryEraseCircle(world2D, target.eraseRadius))
             {
-                target.EraseCircle(world2D, target.eraseRadius);
                 _lastDigPos = world2D;
             }
         }
