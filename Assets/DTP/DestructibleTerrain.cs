@@ -46,7 +46,7 @@ namespace slash_DTP
 
         [Header("Preset")]
         [Tooltip("Optional. If assigned, its settings are applied in Awake and auto-scaled to this terrain's texture resolution (see TerrainPreset). Overrides the fields below.")]
-        public TerrainPreset preset;
+        public TerrainPresetBase preset;
 
         [Header("Texture Settings")]
         public TextureSettings textureSettings = new TextureSettings();
@@ -55,6 +55,8 @@ namespace slash_DTP
         public int chunkSize = 128;
         public float alphaThreshold = 0.1f;
         public float simplifyTolerance = 1f;
+        [Tooltip("Trim shallow corners on complex detached colliders. Disable to use only the standard outline simplification.")]
+        public bool adaptiveChunkSimplification = true;
 
         [Header("Destruction Settings")]
         public float eraseRadius = 0.5f;
@@ -78,6 +80,13 @@ namespace slash_DTP
         public float minChunkGravity = 1f;
         public float maxChunkGravity = 5f;
         public bool enableIslandFalling = true;
+
+        [Tooltip("Rigidbody2D interpolation for newly detached pieces. Each piece inherits this mode for further splits.")]
+        public RigidbodyInterpolation2D chunkInterpolation = RigidbodyInterpolation2D.None;
+
+        [Tooltip("Off checks for detached pieces while digging. On waits three frames after the last dig to group cuts and reduce scan work. Physics still waits for colliders.")]
+        public bool debounceIslandDetection = false;
+
         public bool enableImpactWelding = true;
 
         [Tooltip("If true, falling chunks that leave the camera view are destroyed (freeing memory + physics/render cost) instead of just sleeping off-screen. Destroyed chunks do NOT reappear if the camera pans back — best for mobile cleanup/FPS in games where chunks fall away and aren't revisited.")]
@@ -135,10 +144,6 @@ namespace slash_DTP
 
         static readonly Color32 clearColor = new Color32(0, 0, 0, 0);
 
-        // --- STATIC MEMORY HOIST (0 GC) ---
-        private static int[] nextNode;
-        private static bool[] vertexVisited;
-        private static int[] usedNodes;
         private static int usedNodesCount = 0;
 
         // Converted to static! All chunks share the Mainland's massive buffer.
@@ -152,22 +157,53 @@ namespace slash_DTP
         // gap. Snapshotting at dispatch gives the flood a stable graph. Per-byte atomicity
         // does NOT provide this: it stops torn bytes, not torn traversal.
         private static NativeArray<byte> _bfsSolidSnapshot;
+        // The shared snapshot can only be patched when this terrain supplied it.
+        // Keep this independent of collider/visual queues, which may drain before BFS.
+        private static DestructibleTerrain _snapshotOwner;
+        private int _firstChangedRow = int.MaxValue;
+        private int _lastChangedRow = -1;
+
+        private void MarkSnapshotRows(int first, int last)
+        {
+            _firstChangedRow = Mathf.Min(_firstChangedRow, first);
+            _lastChangedRow = Mathf.Max(_lastChangedRow, last);
+        }
+
+        // Called only after the last reader of the shared buffer has completed.
+        private void RefreshIslandSnapshot()
+        {
+            int size = texWidth * texHeight;
+            if (!_bfsSolidSnapshot.IsCreated || _bfsSolidSnapshot.Length < size)
+            {
+                if (_bfsSolidSnapshot.IsCreated) _bfsSolidSnapshot.Dispose();
+                _snapshotOwner = null;
+                _bfsSolidSnapshot = new NativeArray<byte>(size, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            }
+
+            if (!ReferenceEquals(_snapshotOwner, this))
+            {
+                NativeArray<byte>.Copy(solidMap, _bfsSolidSnapshot, size);
+                _snapshotOwner = this;
+            }
+            else if (_lastChangedRow >= _firstChangedRow)
+            {
+                int offset = _firstChangedRow * texWidth;
+                int count = (_lastChangedRow - _firstChangedRow + 1) * texWidth;
+                NativeArray<byte>.Copy(solidMap, offset, _bfsSolidSnapshot, offset, count);
+            }
+            _firstChangedRow = int.MaxValue;
+            _lastChangedRow = -1;
+        }
 
         private static Vector2[][] caseToLines = new Vector2[16][];
         private static bool caseLookupInitialized = false;
 
-        // prewarm flag — set true after first successful prewarm.
-        // Burst JIT-compiles each job on first Schedule/Run; running RebuildChunkPipelineJob
-        // once with arrayLength=0 forces the compile during scene Init (~60ms one-time cost
-        // moves to load time) instead of on the first heavy gameplay frame. Editor-only
-        // benefit: shipping/AOT builds compile Burst at build time, no runtime JIT.
-        private static bool _burstJobsPrewarmed = false;
+#if UNITY_EDITOR
+        // Warm the rebuild job once per session. Player builds use Burst AOT.
+        private static bool _burstJobsPrewarmed;
+#endif
 
-        // NATIVE EQUIVALENTS OF MARCHING SQUARES BUFFERS
-        // Allocated alongside the managed arrays so each Burst-migration step can
-        // switch its function to the native version without breaking the others.
-        // 6F removes the managed copies once everything reads from native.
-        // padBufferNative: per-chunk solidness with a 1-cell border, mirrors padBuffer.
+        // Marching squares uses a one-cell border around the solidity grid.
         // caseLineCount[c] / caseLineData[c*4 + i]: flattened caseToLines for Burst.
         //   Each marching-squares case has 0, 2, or 4 line endpoints; we reserve 4
         //   slots per case (16 cases × 4 = 64 entries).
@@ -187,22 +223,8 @@ namespace slash_DTP
         // managed list because PolygonCollider2D.SetPath has no NativeArray overload.
         private static List<Vector2> _setPathList = new List<Vector2>(1024);
 
-        // filter tiny/excessive contour paths in RebuildChunk before
-        // pc.SetPath. With heavy fragmentation (chunk carved from within or with
-        // many small disconnected pieces), marching squares can emit 100+ contours
-        // per logical chunk. Each pc.SetPath rebuilds a Box2D fixture (~5-10ms),
-        // so 100 paths = 500ms+ per chunk rebuild. Profile showed RebuildChunk
-        // Max 758ms in this scenario. These tiny pieces will either become real
-        // falling-chunk extractions on the next BFS pass (if disconnected) or are
-        // visual-only debris that doesn't need accurate collision.
-        // MIN_CONTOUR_AREA_PX_SQR: paths with signed-area magnitude below this
-        // threshold (in squared pixels) are skipped. 64 = ~8×8 piece — anything
-        // smaller is visual-only debris. Pixel-based so it scales correctly with
-        // user's ppu setting.
-        // MAX_PATHS_PER_CHUNK: hard cap on path count per logical chunk. Largest
-        // by area kept; rest dropped. 16 paths × ~5ms pc.SetPath = ~80ms worst
-        // case rebuild — still high but bounded vs the 758ms unbounded case.
-        [Tooltip("Minimum signed-area magnitude (squared pixels) for a contour path to make it into a PolygonCollider2D. Smaller paths are dropped — the player can't walk on a 4×4 fragment of terrain anyway, but each path still costs ~1ms in pc.SetPath. Raise to 256 (16×16 floor) or 1024 (32×32 floor) to skip more clutter. 64 default keeps medium fragments; higher values reduce per-rebuild cost on heavily fragmented chunks.")]
+        // Keep the largest eligible contours when a cell exceeds the path limit.
+        [Tooltip("Minimum collider path area in square pixels. Lower for small details or raise to reduce collision work on fragmented terrain.")]
         public float minContourAreaPxSqr = 256f;
         private const int MAX_PATHS_PER_CHUNK = 8;
 
@@ -305,6 +327,8 @@ namespace slash_DTP
         // ApplyParallelRebuildResult sub-sections (the 8.76ms spike target).
         private static readonly ProfilerMarker s_pmApply_AreaFilter = new ProfilerMarker("DT.Apply.AreaFilter");
         private static readonly ProfilerMarker s_pmApply_Sort = new ProfilerMarker("DT.Apply.Sort");
+        private static readonly ProfilerMarker s_pmAdaptive = new ProfilerMarker("DT.Apply.AdaptiveSimplify");
+        private static readonly ProfilerMarker s_pmReduced = new ProfilerMarker("DT.Apply.ReducedSetPath");
         private static readonly ProfilerMarker s_pmApply_SetPath = new ProfilerMarker("DT.Apply.SetPath");
         private static readonly ProfilerMarker s_pmApply_Deactivate = new ProfilerMarker("DT.Apply.Deactivate");
 
@@ -316,6 +340,7 @@ namespace slash_DTP
         private static readonly ProfilerMarker s_pmExtract_SpawnInstance = new ProfilerMarker("DT.Extract.SpawnInstance");
 
         // StampAndDestroy sub-sections (the 9.35ms merge spike target).
+        private static readonly ProfilerMarker s_pmStamp_Drain = new ProfilerMarker("DT.Stamp.DrainDetection");
         private static readonly ProfilerMarker s_pmStamp_MergeStamp = new ProfilerMarker("DT.Stamp.MergeStampJob");
         private static readonly ProfilerMarker s_pmStamp_DestroyVisuals = new ProfilerMarker("DT.Stamp.DestroyVisuals");
         private static readonly ProfilerMarker s_pmStamp_FlagDirty = new ProfilerMarker("DT.Stamp.FlagDirty");
@@ -382,7 +407,9 @@ namespace slash_DTP
         private static List<List<Vector2>> validPathsBuffer = new List<List<Vector2>>(64);
 
         // ZERO-GC ARRAY TRACKERS
-        private bool[] isChunkDirty;
+        // Weld priority and queue membership must always use the same grid.
+        private enum ColliderWork : byte { Clean, Dirty, Weld }
+        private ColliderWork[] _colliderWork;
         private List<int> dirtyChunksList = new List<int>(512);
 
         private bool[] isVisualDirty;
@@ -392,20 +419,24 @@ namespace slash_DTP
         // visual reload is instant rather than smeared across 4-6 frames.
         private bool forceDrainVisuals;
 
-        // --- DEFERRED PHYSICS ACTIVATION ---
-        // Replaces the synchronous spawn-site RebuildChunk loop that was costing
-        // 70-100ms per spawn frame. New falling chunks spawn with rb.simulated=false
-        // (Box2D ignores them entirely — no overlap resolution, no "fly off" bug).
-        // The throttled rebuild loop processes spawn-area dirty chunks at 16/frame.
-        // Each LateUpdate, the pending list is scanned: when all chunks in a falling
-        // chunk's AABB are clean, rb.simulated = true (chunk starts falling).
-        private struct PendingPhysicsActivation
+        // Each new piece owns its activation. A pooled or destroyed parent cannot
+        // drop a pending child from a queue or accidentally activate a reused one.
+        private bool _awaitingSpawn, _holdsCover, _retriedOutline;
+        private Vector2 _spawnVelocity;
+        private float _spawnSpin;
+        private DestructibleTerrain _spawnSource;
+        private int _spawnFrame, _sourceGeneration, _gridGeneration;
+        private List<int> _sourceCells;
+        private byte[] _initialColliderCells;
+
+        // Only cells that actually lost pixels participate. The first rebuild
+        // after a cut satisfies it even if another edit dirties that cell again.
+        private struct RemovalCell
         {
-            public DestructibleTerrain dt;
-            public int rcx0, rcx1, rcy0, rcy1;
-            public int safetyFrames; // Force-activate after this many frames as a fallback.
+            public int since, holds;
         }
-        private readonly List<PendingPhysicsActivation> pendingPhysicsActivations = new List<PendingPhysicsActivation>();
+        private RemovalCell[] _removals;
+        private int _pendingRemovals;
         private List<int> dirtyVisualsList = new List<int>(512);
 
         // Pre-allocate the edges list so it NEVER resizes during massive explosions!
@@ -414,7 +445,16 @@ namespace slash_DTP
         // (active + disabled map prefabs in scene hierarchy).
         static List<Edge> edges = new List<Edge>(131072);
 
-        private static readonly List<Collider2D> sCollScratch = new List<Collider2D>(16);
+        // A stamped piece still supports other bodies until the mainland's
+        // replacement paths have been applied. Allocate only on welding terrain.
+        private struct WeldSupport
+        {
+            public DestructibleTerrain piece;
+            public List<int> cells;
+        }
+        private List<WeldSupport> _weldSupports;
+        private NativeArray<byte> _stampCells;
+        private DestructibleTerrain _weldTarget;
 
         // COMPONENT CACHING
         [HideInInspector] public SpriteRenderer spriteRend;
@@ -427,8 +467,6 @@ namespace slash_DTP
         // Auto-merge: settled chunks merge back into mainland after resting for this duration
         private float _restTimer = 0f;
         private Vector3 _lastRestPos;
-        // Frames spent stranded at rb.simulated=false; drives the orphan self-activation safety net.
-        private int _activationGrace;
 
         // per-instance cached mainland reference resolved by
         // FindNearbyMainland's first successful OverlapBoxNonAlloc query. Used
@@ -469,20 +507,7 @@ namespace slash_DTP
         // physicsStep=4 — same effective marching-squares grid (128 cells) per
         // chunk as mainland, so per-chunk rebuild cost is mainland-equivalent
         // (~1-2ms). Per-dig touches 1-4 chunks = ~3-8ms.
-        // Briefly tried 256 (16×16 grid) for finer per-rebuild cost. Profile
-        // confirmed RebuildChunk was already mainland-equivalent at 512 — the
-        // residual lag was the BFS Complete stall (fixed by Phase 14 non-blocking
-        // BFS). Reverted to 512 to keep Box2D fixture count manageable on mobile
-        // (256 = 4× more dynamic fixtures per huge chunk).
         private const int FALLING_CHUNK_PIXEL_DIM = 512;
-
-        // Falling chunks above this dimension switch to visual sub-chunks (Phase 7).
-        // Below threshold: single texture + tex.Apply on the parent spriteRend
-        // (cheap for small chunks). Above threshold: subdivide into visualChunkSize-
-        // sized sub-textures so digs only re-upload the dirty 256x256 area instead
-        // of the full huge texture (was costing 30+ms per dig frame on mobile for
-        // near-5M-pixel chunks).
-        private const int FALLING_VISUAL_CHUNK_MIN_DIM = 512;
 
         // Per-instance step used by RebuildChunk. 
         // Mainland keeps this at 1; falling chunks set it to their downsampling stride.
@@ -503,20 +528,9 @@ namespace slash_DTP
         // matter (we overwrite everything anyway).
         private Texture2D _pooledTexture;
 
-        // deferred Init for falling chunks. ExtractAndSpawnIsland
-        // splits its work — texture allocation, extraction job, GhostSweep, Apply,
-        // GameObject activation, and Sprite assignment all run in frame 0
-        // (synchronously). The heavy InitializeAsFallingChunkSingle / SetupAsBox-
-        // Debris call (which runs ClearByteArrayJob + PopulateFallingSolidMapJob
-        // + CreateChunks + dirty-flagging — ~5–15ms) is staged into the dt's next
-        // LateUpdate via these fields. ProcessPendingInit() at the top of
-        // LateUpdate consumes them.
-        // Snapshot is required because islandPixelBuffer is a `static` field
-        // shared across all instances; next frame's BFS would overwrite it
-        // before the deferred Init runs. Allocator.Persistent + dispose on
-        // consume / OnDestroy.
+        // Extraction writes the child texture and solid map together. Only
+        // collider setup and activation need to wait for the child's LateUpdate.
         private bool _hasPendingInit;
-        private NativeArray<int> _pendingInitSnapshot;
         private int _pendingInitPixelCount;
         private int _pendingInitWidth;
         private int _pendingInitHeight;
@@ -537,9 +551,6 @@ namespace slash_DTP
         private static int currentSearchId = 0;
         private static int startSearchId = 0;
         private static int mainlandId = 1;
-
-        // Change padBuffer from int[] to byte[]
-        private static byte[] padBuffer;
 
         private static NativeArray<int> floodStack;
         private static NativeArray<int> islandPixelBuffer;
@@ -642,11 +653,8 @@ namespace slash_DTP
             public int radiusPx;
         }
         private List<ScanRequest> pendingScans = new List<ScanRequest>(64);
-        // Floating-island detection is debounced to the cut PAUSING: scans accumulate
-        // while digging and only dispatch once no dig has happened for
-        // DETECT_DEBOUNCE_FRAMES, so a region peeled over many frames detaches as ONE
-        // seam-free chunk. Scans are retained until a batch finds nothing floating, so
-        // several detached pieces drain one per frame once the cut stops.
+        // Keep scan boundaries until all islands have been extracted. Optionally
+        // wait for a pause in digging before starting the batch.
         private int _lastDigFrame = -1000;
         private const int DETECT_DEBOUNCE_FRAMES = 3;
 
@@ -661,7 +669,6 @@ namespace slash_DTP
             }
         }
 
-        private List<GameObject> reusableNewIslands = new List<GameObject>();
 
         private struct DamageEvent
         {
@@ -669,6 +676,9 @@ namespace slash_DTP
             public float radius;
         }
         private List<DamageEvent> pendingDamage = new List<DamageEvent>();
+
+        // Colliders can lag behind the pixels during extraction and rebuilds.
+        private static readonly List<DestructibleTerrain> activeTerrains = new List<DestructibleTerrain>();
 
         [HideInInspector] public TerrainConfig config;
         public struct TerrainConfig
@@ -705,6 +715,7 @@ namespace slash_DTP
 
         void Init()
         {
+            if (ReferenceEquals(_snapshotOwner, this)) _snapshotOwner = null;
             // explicit mainland flag. Init() runs only on the persistent
             // mainland terrain (falling chunks use InitializeAsFallingChunkSingle /
             // SetupAsBoxDebris paths instead). Setting this here makes IsMainland
@@ -721,12 +732,6 @@ namespace slash_DTP
                 if (solidMap.IsCreated) solidMap.Dispose();
                 solidMap = new NativeArray<byte>(totalPixels, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             }
-            if (!islandPixelBuffer.IsCreated || islandPixelBuffer.Length < totalPixels)
-            {
-                if (islandPixelBuffer.IsCreated) islandPixelBuffer.Dispose();
-                islandPixelBuffer = new NativeArray<int>(totalPixels, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            }
-
             byte alphaCutoff = (byte)Mathf.Clamp(alphaThreshold * 255f, 1f, 255f);
             bool needCount = (currentSolidPixels == -1);
 
@@ -760,10 +765,6 @@ namespace slash_DTP
             int padLen = (effectiveCells + 2) * (effectiveCells + 2);
             int safeUsedNodesSize = maxEdges * 2;
 
-            // NATIVE-ONLY MARCHING SQUARES BUFFERS
-            // 6A-6E moved every consumer to NativeArrays. The old managed mirrors
-            // (padBuffer, nextNode, vertexVisited, usedNodes) are no longer
-            // allocated — saves ~630KB of dead managed memory at startup.
             if (!padBufferNative.IsCreated || padBufferNative.Length < padLen)
             {
                 if (padBufferNative.IsCreated) padBufferNative.Dispose();
@@ -1078,6 +1079,8 @@ namespace slash_DTP
             [ReadOnly] public NativeArray<Color32> fPixels;
             public NativeArray<Color32> rawPixels;
             public NativeArray<byte> solidMap;
+            public NativeArray<byte> touched;
+            public int cellSize, cellsX, visualSize, visualsX, visualOffset;
             public NativeList<MergeParticleEvent> particleEvents;
             public NativeArray<int> result; // [minX, maxX, minY, maxY, mapChanged]
 
@@ -1106,7 +1109,7 @@ namespace slash_DTP
                     float rowFx = origin_fx + stepX_fx * startX + stepY_fx * sy;
                     float rowFy = origin_fy + stepX_fy * startX + stepY_fy * sy;
                     int sRowBase = sy * texWidth;
-
+                    int nextCell = 0, nextVisual = 0;
                     for (int sx = startX; sx <= endX; sx++)
                     {
                         int sIdx = sRowBase + sx;
@@ -1121,6 +1124,20 @@ namespace slash_DTP
                                 Color32 fPixel = fPixels[fIdx];
                                 if (fPixel.a >= alphaCutoff)
                                 {
+                                    // A row visits cells in ascending order. Divide only on
+                                    // the first solid write in each occupied cell.
+                                    if (sx >= nextCell)
+                                    {
+                                        int cx = sx / cellSize;
+                                        touched[(sy / cellSize) * cellsX + cx] = 1;
+                                        nextCell = (cx + 1) * cellSize;
+                                    }
+                                    if (visualsX > 0 && sx >= nextVisual)
+                                    {
+                                        int vx = sx / visualSize;
+                                        touched[visualOffset + (sy / visualSize) * visualsX + vx] = 1;
+                                        nextVisual = (vx + 1) * visualSize;
+                                    }
                                     Color32 writeColor = fPixel;
                                     Color32 existing = rawPixels[sIdx];
                                     if (existing.a >= alphaCutoff)
@@ -1131,7 +1148,8 @@ namespace slash_DTP
                                             (byte)(writeColor.b * 0.4f),
                                             255);
 
-                                        if (enableDebrisParticles != 0 && rng.NextFloat() < particleSpawnChance)
+                                        if (enableDebrisParticles != 0 && particleEvents.Length < MAX_PARTICLES_PER_MERGE &&
+                                            rng.NextFloat() < particleSpawnChance)
                                         {
                                             particleEvents.Add(new MergeParticleEvent
                                             {
@@ -1166,16 +1184,7 @@ namespace slash_DTP
             }
         }
 
-        // Burst-compile the dig path itself.
-        // Profile data (Phase 8 baseline, dev build):
-        //   ProcessEraseCircle: 8.19ms / 4 ErasePixelsInChunkGrid calls
-        //                       16,322 NativeArray accesses (mostly safety checks).
-        //   solidMap[index] reads + writes dominate; managedRawPixels is fast.
-        // Strategy: replace the per-chunk loop with ONE Burst job over the whole
-        // brush AABB. Job writes rawPixels + solidMap (no safety in Burst). The
-        // managedRawPixels mirror is post-synced from rawPixels for the brush
-        // AABB (per-row Copy = memcpy). Visual chunk dirty rects already use
-        // brush AABB so no per-chunk granularity is lost.
+        // Process the brush bounds in one job and report the changed pixel rectangle.
         [BurstCompile]
         private struct EraseBrushJob : IJob
         {
@@ -1310,35 +1319,16 @@ namespace slash_DTP
             }
         }
 
-        // Burst-compiled population of a falling chunk's solidMap from a list of local
-        // pixel indices. For huge detachments (1M-5M pixels) the managed loop costs
-        // 30-150ms via NativeArray safety overhead per write; Burst-compiled drops to
-        // sub-millisecond.
-        [BurstCompile(CompileSynchronously = true)]
-        private struct PopulateFallingSolidMapJob : IJob
-        {
-            [ReadOnly] public NativeArray<int> activeLocalPixels;
-            [WriteOnly] public NativeArray<byte> solidMap;
-            public int pixelCount;
-
-            public void Execute()
-            {
-                for (int i = 0; i < pixelCount; i++)
-                {
-                    solidMap[activeLocalPixels[i]] = 1;
-                }
-            }
-        }
-
-        // Extraction transform job (release/build branch). Same as the editor variant
-        // plus the rawPixels/newPixels work since release uses NativeArrays directly
-        // (no managed mirror). Single Burst pass handles the entire per-pixel loop.
+        // The flood emits horizontal runs. Consume them directly, splitting at
+        // chunk edges so each run needs only one dirty flag and coordinate lookup.
         [BurstCompile(CompileSynchronously = true)]
         private struct ExtractTransformReleaseJob : IJob
         {
-            public NativeArray<int> islandPixelBuffer;
+            [ReadOnly] public NativeArray<int> islandPixelBuffer;
+            [WriteOnly] public NativeArray<byte> childSolidMap;
             public NativeArray<byte> solidMap;
             public NativeArray<byte> dirtyChunkBitset;
+            public int childOffset, childColumns;
             public NativeArray<Color32> rawPixels;
             [WriteOnly] public NativeArray<Color32> newPixels;
             public Color32 clearColor;
@@ -1352,44 +1342,46 @@ namespace slash_DTP
 
             public void Execute()
             {
-                // Clear ALL bbox pixels first. Without this, non-island positions
-                // in newPixels carry uninitialized Texture2D data (often grey on
-                // Android), producing a grey square around the extracted shape.
-                // The dev branch hides this via System.Array.Clear on the managed
-                // mirror; release has no mirror so we must clear newPixels directly.
-                int totalBboxPixels = newPixels.Length;
-                for (int j = 0; j < totalBboxPixels; j++)
+                // Each flood index is unique. A full rectangle overwrites every
+                // destination entry, including when the texture came from the pool.
+                int area = newPixels.Length;
+                if (islandPixelCount != area)
                 {
-                    newPixels[j] = clearColor;
+                    for (int j = 0; j < area; j++)
+                        newPixels[j] = clearColor;
                 }
 
-                for (int i = 0; i < islandPixelCount; i++)
+                int i = 0;
+                while (i < islandPixelCount)
                 {
                     int idx = islandPixelBuffer[i];
                     int py = idx / texWidth;
                     int px = idx - py * texWidth;
-                    int localIdx = (py - islandMinY) * width + (px - islandMinX);
-
-                    newPixels[localIdx] = rawPixels[idx];
-                    rawPixels[idx] = clearColor;
-                    solidMap[idx] = 0;
-                    islandPixelBuffer[i] = localIdx;
-
-                    int chunkIdx = (py / chunkSize) * chunksX + (px / chunkSize);
-                    dirtyChunkBitset[chunkIdx] = 1;
+                    int localIdx = (py - islandMinY) * width + px - islandMinX;
+                    int cx = px / chunkSize;
+                    dirtyChunkBitset[(py / chunkSize) * chunksX + cx] = 1;
+                    int childX = (px - islandMinX) / FALLING_CHUNK_PIXEL_DIM;
+                    int childY = (py - islandMinY) / FALLING_CHUNK_PIXEL_DIM;
+                    dirtyChunkBitset[childOffset + childY * childColumns + childX] = 1;
+                    // Consecutive linear indices may cross a texture row.
+                    int remaining = math.min(texWidth, (cx + 1) * chunkSize) - px;
+                    remaining = math.min(remaining, (childX + 1) * FALLING_CHUNK_PIXEL_DIM - (px - islandMinX));
+                    do
+                    {
+                        newPixels[localIdx] = rawPixels[idx];
+                        childSolidMap[localIdx] = 1;
+                        rawPixels[idx] = clearColor;
+                        solidMap[idx] = 0;
+                        i++;
+                        idx++;
+                        localIdx++;
+                    }
+                    while (--remaining > 0 && i < islandPixelCount && islandPixelBuffer[i] == idx);
                 }
             }
         }
 
-        // Ghost outline sweep job. Iterates the island AABB; for each empty cell with
-        // a faded-but-not-zero alpha and an empty 4-neighbor, clears the pixel. This
-        // is the visual residue cleanup after extraction. For huge detachments it
-        // dominated extraction cost (5M iterations × multiple NativeArray reads
-        // ≈ 200ms). Burst-compiled drops to ~5-15ms.
-        // NOTE: operates on a NativeArray<Color32> (rawPixels). For editor mainland
-        // path, callers must sync managedRawPixels (AABB+1 border) -> rawPixels before
-        // the job, and rawPixels -> managedRawPixels after. The +1 border is required
-        // because the job reads adjacent pixels at the AABB boundary.
+        // Clear faint edge pixels left behind when an island is extracted.
         [BurstCompile(CompileSynchronously = true)]
         private struct GhostSweepJob : IJob
         {
@@ -2310,16 +2302,7 @@ namespace slash_DTP
         // scanned by managed code post-job to call FlagChunkDirty + chunkSignatures.
         private static NativeArray<byte> _dirtyChunkBitset;
 
-        // Off-thread BFS via Schedule()/Complete() across frames.
-        // The synchronous BFS pipeline (ScanBoundaryForIslands -> CheckBoundaryPixel ->
-        // DetectFloatingIsland) was costing 5-50ms/frame on the main thread during
-        // continuous digging. The boundary scan + BFS work is moved off-thread for
-        // mainland: the job is scheduled at end of LateUpdate damage processing and
-        // completed at the start of the NEXT frame's LateUpdate. Detachment spawning
-        // gets a 1-frame latency (8.3ms at 120fps) — imperceptible.
-        // Falling chunks keep the synchronous DetectFloatingIsland wrapper because
-        // they rarely run BFS and the wrapper waits for any in-flight async via
-        // _globalBfsHandle.Complete() to avoid races on shared NativeArrays.
+        // Mainland and falling pieces both use the asynchronous scan queue.
         private struct PendingScanRequest
         {
             public int pixCX;
@@ -2348,7 +2331,6 @@ namespace slash_DTP
             public NativeArray<int> islandPixelBuffer;
             [ReadOnly] public NativeArray<PendingScanRequest> pendingScans;
             public int pendingScanCount;
-            public NativeArray<int> outputBuffer; // per-instance snapshot of islandPixelBuffer
             public NativeArray<int> result;       // per-instance 7-int result
 
             public int texWidth, texHeight;
@@ -2420,14 +2402,6 @@ namespace slash_DTP
                 result[4] = finalIslandMaxX;
                 result[5] = finalIslandMinY;
                 result[6] = finalIslandMaxY;
-
-                if (foundFloating)
-                {
-                    for (int i = 0; i < finalIslandPixelCount; i++)
-                    {
-                        outputBuffer[i] = islandPixelBuffer[i];
-                    }
-                }
             }
 
             private bool TryDetectFloating(int gx, int gy, ref int currentSearchId,
@@ -2587,12 +2561,11 @@ namespace slash_DTP
             }
         }
 
-        // Phase 5 per-instance fields. Only mainland actively uses them — falling
-        // chunks fall back to the synchronous DetectFloatingIsland wrapper which
-        // waits for _globalBfsHandle to drain before running.
+        // The job writes its flood indices directly into the owning terrain's
+        // output buffer. Extraction finishes before the next scan can reuse it.
         private NativeList<PendingScanRequest> _pendingScansNative;
         private NativeArray<int> _myBfsResult;       // 7 ints (mirrors _bfsResult layout)
-        private NativeArray<int> _bfsOutputBuffer;   // snapshot of islandPixelBuffer if floating
+        private NativeArray<int> _bfsOutputBuffer;
         private JobHandle _myBfsHandle;
         private bool _hasPendingDetection;
 
@@ -2603,16 +2576,11 @@ namespace slash_DTP
                                                      // Burst EraseBrushJob support
         private NativeArray<int> _eraseResult;       // 6 ints: minX, maxX, minY, maxY, changed, solidDelta
 
-        // Deferred-disable of parent SpriteRenderer for falling chunks
-        // that use deferred-upload visual sub-chunks. Set true at spawn; cleared
-        // by ApplyVisuals once dirtyVisualsList drains (= all sub-chunks have had
-        // their first GPU upload).
-        private bool _deferredParentDisable;
         // Global serialization: ALL BFS jobs (sync wrapper or async) chain through
         // this handle so they don't race on the shared static NativeArrays.
         private static JobHandle _globalBfsHandle;
         // Global gate: only ONE instance may have a BFS dispatched at a time. The BFS
-        // scratch buffers (pixelVisitId/floodStack/islandPixelBuffer) and the search-id
+        // scratch buffers (pixelVisitId/floodStack) and the search-id
         // state are static/shared; two same-frame dispatches capture the same id range
         // and corrupt each other on the shared buffer (each indexes with its own
         // texWidth). Serializing dispatch keeps the ranges disjoint. Released wherever
@@ -2825,95 +2793,8 @@ namespace slash_DTP
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticNativeArrays()
         {
-            if (pixelVisitId.IsCreated) pixelVisitId.Dispose();
-            if (_bfsSolidSnapshot.IsCreated) _bfsSolidSnapshot.Dispose();
-            if (floodStack.IsCreated) floodStack.Dispose();
-            if (islandPixelBuffer.IsCreated) islandPixelBuffer.Dispose();
-            if (_bfsResult.IsCreated) _bfsResult.Dispose();
-            if (_dirtyChunkBitset.IsCreated) _dirtyChunkBitset.Dispose();
-            // native marching squares buffers.
-            if (padBufferNative.IsCreated) padBufferNative.Dispose();
-            if (caseLineCount.IsCreated) caseLineCount.Dispose();
-            if (caseLineData.IsCreated) caseLineData.Dispose();
-            if (edgesNative.IsCreated) edgesNative.Dispose();
-            if (nextNodeNative.IsCreated) nextNodeNative.Dispose();
-            if (vertexVisitedNative.IsCreated) vertexVisitedNative.Dispose();
-            if (usedNodesNative.IsCreated) usedNodesNative.Dispose();
-            if (rdpKeepFlagsNative.IsCreated) rdpKeepFlagsNative.Dispose();
-            pixelVisitId = default;
-            floodStack = default;
-            islandPixelBuffer = default;
-            _globalBfsInFlight = false;
-            _bfsResult = default;
-            _dirtyChunkBitset = default;
-            padBufferNative = default;
-            caseLineCount = default;
-            caseLineData = default;
-            edgesNative = default;
-            nextNodeNative = default;
-            vertexVisitedNative = default;
-            usedNodesNative = default;
-            rdpKeepFlagsNative = default;
-            // 6D: contour output containers.
-            if (contoursVertsNative.IsCreated) contoursVertsNative.Dispose();
-            if (contourSpansNative.IsCreated) contourSpansNative.Dispose();
-            if (_traceResultNative.IsCreated) _traceResultNative.Dispose();
-            contoursVertsNative = default;
-            contourSpansNative = default;
-            _traceResultNative = default;
-            // 6E: simplified contour outputs and RDP scratch.
-            if (simplifiedVertsNative.IsCreated) simplifiedVertsNative.Dispose();
-            if (simplifiedSpansNative.IsCreated) simplifiedSpansNative.Dispose();
-            if (rdpStackNative.IsCreated) rdpStackNative.Dispose();
-            if (rdpScratchNative.IsCreated) rdpScratchNative.Dispose();
-            simplifiedVertsNative = default;
-            simplifiedSpansNative = default;
-            rdpStackNative = default;
-            rdpScratchNative = default;
-
-            // per-slot parallel rebuild buffers.
-            if (padBuffersB.IsCreated) padBuffersB.Dispose();
-            if (edgeBuffersB.IsCreated) edgeBuffersB.Dispose();
-            if (nextNodeBuffersB.IsCreated) nextNodeBuffersB.Dispose();
-            if (vertexVisitedBuffersB.IsCreated) vertexVisitedBuffersB.Dispose();
-            if (usedNodesBuffersB.IsCreated) usedNodesBuffersB.Dispose();
-            if (contourVertsBuffersB.IsCreated) contourVertsBuffersB.Dispose();
-            if (contourSpansBuffersB.IsCreated) contourSpansBuffersB.Dispose();
-            if (simplVertsBuffersB.IsCreated) simplVertsBuffersB.Dispose();
-            if (simplSpansBuffersB.IsCreated) simplSpansBuffersB.Dispose();
-            if (rdpStackBuffersB.IsCreated) rdpStackBuffersB.Dispose();
-            if (rdpScratchBuffersB.IsCreated) rdpScratchBuffersB.Dispose();
-            if (rdpKeepFlagsBuffersB.IsCreated) rdpKeepFlagsBuffersB.Dispose();
-            if (edgeCountsB.IsCreated) edgeCountsB.Dispose();
-            if (usedNodeCountsB.IsCreated) usedNodeCountsB.Dispose();
-            if (contourSpanCountsB.IsCreated) contourSpanCountsB.Dispose();
-            if (simplSpanCountsB.IsCreated) simplSpanCountsB.Dispose();
-            if (slotPrevUsedCountB.IsCreated) slotPrevUsedCountB.Dispose();
-            if (outNewSignaturesB.IsCreated) outNewSignaturesB.Dispose();
-            if (outSignatureChangedB.IsCreated) outSignatureChangedB.Dispose();
-            if (outOverflowedB.IsCreated) outOverflowedB.Dispose();
-            if (chunkIndicesB.IsCreated) chunkIndicesB.Dispose();
-            if (prevSignaturesB.IsCreated) prevSignaturesB.Dispose();
-            padBuffersB = default; edgeBuffersB = default; nextNodeBuffersB = default;
-            vertexVisitedBuffersB = default; usedNodesBuffersB = default;
-            contourVertsBuffersB = default; contourSpansBuffersB = default;
-            simplVertsBuffersB = default; simplSpansBuffersB = default;
-            rdpStackBuffersB = default; rdpScratchBuffersB = default; rdpKeepFlagsBuffersB = default;
-            edgeCountsB = default; usedNodeCountsB = default;
-            contourSpanCountsB = default; simplSpanCountsB = default;
-            slotPrevUsedCountB = default;
-            outNewSignaturesB = default; outSignatureChangedB = default; outOverflowedB = default;
-            chunkIndicesB = default; prevSignaturesB = default;
-            // caseLookupInitialized must reset alongside caseLineData so that the
-            // next play session re-populates the (now-disposed) native tables.
-            caseLookupInitialized = false;
-            // prewarm flag resets too — next session must re-trigger Burst JIT.
-            _burstJobsPrewarmed = false;
-            // clear the global BFS chain handle. Any per-instance handles
-            // from a previous play session are stale; per-instance OnDestroy and
-            // re-Awake will rebuild them. The global handle just needs to be reset
-            // to default so the next Schedule() doesn't depend on a dead handle.
-            _globalBfsHandle = default;
+            activeTerrains.Clear();
+            DisposeStaticNativeArrays();
 
             // Subscribe once for cleanup on play mode exit / app quit. The
             // RuntimeInitializeOnLoadMethod above runs at PLAY MODE ENTRY, so
@@ -2927,7 +2808,14 @@ namespace slash_DTP
 
         private static void DisposeStaticNativeArrays()
         {
+            // Application.quitting can precede the dispatcher's OnDisable.
+            // Complete also releases safety handles when the worker has already finished.
+            _globalBfsHandle.Complete();
+            _globalBfsHandle = default;
+            _globalBfsInFlight = false;
+
             if (pixelVisitId.IsCreated) pixelVisitId.Dispose();
+            _snapshotOwner = null;
             if (_bfsSolidSnapshot.IsCreated) _bfsSolidSnapshot.Dispose();
             if (floodStack.IsCreated) floodStack.Dispose();
             if (islandPixelBuffer.IsCreated) islandPixelBuffer.Dispose();
@@ -2945,7 +2833,7 @@ namespace slash_DTP
             pixelVisitId = default;
             floodStack = default;
             islandPixelBuffer = default;
-            _globalBfsInFlight = false;
+            _bfsSolidSnapshot = default;
             _bfsResult = default;
             _dirtyChunkBitset = default;
             padBufferNative = default;
@@ -3005,11 +2893,16 @@ namespace slash_DTP
             outNewSignaturesB = default; outSignatureChangedB = default; outOverflowedB = default;
             chunkIndicesB = default; prevSignaturesB = default;
             caseLookupInitialized = false;
+#if UNITY_EDITOR
             _burstJobsPrewarmed = false;
+#endif
         }
 
         void OnDisable()
         {
+            ReleaseSpawnCover();
+            activeTerrains.Remove(this);
+            if (ReferenceEquals(_snapshotOwner, this)) _snapshotOwner = null;
             // Pooling deactivates chunks via SetActive(false), which fires OnDisable
             // (not OnDestroy). If we were the BFS dispatcher, release the global lock
             // here so a pooled chunk can't deadlock detection for every instance.
@@ -3036,16 +2929,11 @@ namespace slash_DTP
             if (_bfsOutputBuffer.IsCreated) _bfsOutputBuffer.Dispose();
             if (_mergeParticles.IsCreated) _mergeParticles.Dispose();
             if (_mergeResult.IsCreated) _mergeResult.Dispose();
+            if (_stampCells.IsCreated) _stampCells.Dispose();
             if (_sigResult.IsCreated) _sigResult.Dispose();
             if (_eraseResult.IsCreated) _eraseResult.Dispose();
             // release the pooled falling-chunk Texture2D if held.
             if (_pooledTexture != null) { Destroy(_pooledTexture); _pooledTexture = null; }
-            // dispose pending init snapshot if still queued.
-            if (_pendingInitSnapshot.IsCreated)
-            {
-                _pendingInitSnapshot.Dispose();
-                _hasPendingInit = false;
-            }
             // remove from slept-chunk registry if still listed. Static
             // list survives this instance's destruction otherwise → wake walks
             // would dereference a destroyed dt.
@@ -3163,6 +3051,7 @@ namespace slash_DTP
 
         void OnEnable()
         {
+            activeTerrains.Add(this);
             if (_awakeDeferred)
             {
                 _awakeDeferred = false;
@@ -3175,7 +3064,7 @@ namespace slash_DTP
         // mass/gravity / area, pixel-count limits x area, chunk/visual sizes + rim x linear.
         // Call before texture-derived allocation (Awake does). Public so consumers can apply
         // a preset from code too.
-        public void ApplyPreset(TerrainPreset p)
+        public void ApplyPreset(TerrainPresetBase p)
         {
             if (p == null) return;
 
@@ -3297,14 +3186,22 @@ namespace slash_DTP
 
             if (!floodStack.IsCreated || floodStack.Length < maxFloodSize)
             {
-                if (floodStack.IsCreated) floodStack.Dispose();
+                if (floodStack.IsCreated)
+                {
+                    _globalBfsHandle.Complete();
+                    floodStack.Dispose();
+                }
                 floodStack = new NativeArray<int>(maxFloodSize, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             }
 
             // pixelVisitId still needs to cover the whole map to track what has been checked
             if (!pixelVisitId.IsCreated || pixelVisitId.Length < totalPixels)
             {
-                if (pixelVisitId.IsCreated) pixelVisitId.Dispose();
+                if (pixelVisitId.IsCreated)
+                {
+                    _globalBfsHandle.Complete();
+                    pixelVisitId.Dispose();
+                }
                 pixelVisitId = new NativeArray<int>(totalPixels, Allocator.Persistent, NativeArrayOptions.ClearMemory);
             }
 
@@ -3358,8 +3255,7 @@ namespace slash_DTP
                 // ExtractAndSpawnIsland never has to call AddComponent at runtime.
                 poolObj.AddComponent<BoxCollider2D>().enabled = false;
 
-                // solidMap is now allocated lazily on first use in InitializeAsFallingChunkSingle
-                // / SetupAsBoxDebris. Native (non-GC) allocation is cheap enough to defer.
+                // Allocate the solid map at extraction, once the exact bounds are known.
                 // Eager 5M-byte alloc per pool object × 300 was costing ~5s at startup.
 
                 // Phase 25 ROLLED BACK: tried pre-allocating _pooledTexture at
@@ -3427,44 +3323,24 @@ namespace slash_DTP
             this.smashVelocity = newConfig.smashVelocity;
         }
 
-        // Notice the new parameters!
-        /// <summary>
-        /// FIX 4: Single-chunk + downsampled physics for falling debris.
-        /// Replaces the per-grid-cell rebuild approach, dropping RebuildChunk calls from 256 to 1.
-        /// </summary>
-        // drains the pending Init request set by ExtractAndSpawnIsland
-        // on the SPAWNER's previous LateUpdate. Runs at the top of THIS instance's
-        // LateUpdate. After this call, this instance is fully initialized
-        // (solidMap populated, chunkObjects allocated, chunks marked dirty for
-        // throttled rebuild) — equivalent to what a synchronous ExtractAndSpawn-
-        // Island would have produced in the spawn frame.
-        // Snapshot is disposed here. If something destroyed the dt before this
-        // ran, OnDestroy disposes instead.
+        // The child's texture and solid map were filled before activation.
         void ProcessPendingInit()
         {
             if (!_hasPendingInit) return;
+            if (ReferenceEquals(_snapshotOwner, this)) _snapshotOwner = null;
             _hasPendingInit = false;
 
             if (_pendingInitIsBoxDebris)
             {
-                SetupAsBoxDebris(_pendingInitSnapshot, _pendingInitPixelCount, _pendingInitWidth, _pendingInitHeight);
+                SetupAsBoxDebris(_pendingInitPixelCount, _pendingInitWidth, _pendingInitHeight);
             }
             else
             {
-                InitializeAsFallingChunkSingle(_pendingInitSnapshot, _pendingInitPixelCount, _pendingInitWidth, _pendingInitHeight);
-            }
-
-            // Init sets rb.isKinematic = true as a guard during chunk-grid setup;
-            // re-flip to false here so the spawned chunk actually falls.
-            if (rb != null) rb.bodyType = RigidbodyType2D.Dynamic;
-
-            if (_pendingInitSnapshot.IsCreated)
-            {
-                _pendingInitSnapshot.Dispose();
+                InitializeAsFallingChunkSingle(_pendingInitPixelCount, _pendingInitWidth, _pendingInitHeight);
             }
         }
 
-        private void InitializeAsFallingChunkSingle(NativeArray<int> activeLocalPixels, int pixelCount, int spriteW, int spriteH)
+        private void InitializeAsFallingChunkSingle(int pixelCount, int spriteW, int spriteH, bool fullDetail = false)
         {
             if (spriteRend == null) spriteRend = GetComponent<SpriteRenderer>();
             if (rb == null) rb = GetComponent<Rigidbody2D>();
@@ -3492,22 +3368,7 @@ namespace slash_DTP
             Vector2 spriteWorldSize = new Vector2(texWidth, texHeight) / ppu;
             spriteMin = -Vector2.Scale(spriteWorldSize, pivotNorm);
 
-            int totalPixels = texWidth * texHeight;
-
-            if (!solidMap.IsCreated || solidMap.Length < totalPixels)
-            {
-                if (solidMap.IsCreated) solidMap.Dispose();
-                solidMap = new NativeArray<byte>(totalPixels, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            }
-            new ClearByteArrayJob { arr = solidMap, length = totalPixels }.Run();
-
             currentSolidPixels = pixelCount;
-            new PopulateFallingSolidMapJob
-            {
-                activeLocalPixels = activeLocalPixels,
-                solidMap = solidMap,
-                pixelCount = pixelCount,
-            }.Run();
 
             // MULTI-CHUNK FALLING CHUNKS
             // Was a single logical chunk covering the whole texture; every dig
@@ -3516,7 +3377,7 @@ namespace slash_DTP
             // each with effective grid = FALLING_CHUNK_TARGET_CELLS (128), via
             // physicsStep = chunkPixelDim / TARGET_CELLS = 4. Per-dig only the
             // 1-4 chunks the brush touches get rebuilt (mainland-equivalent).
-            int chunkPixelDim = FALLING_CHUNK_PIXEL_DIM;
+            int chunkPixelDim = fullDetail ? FALLING_CHUNK_TARGET_CELLS : FALLING_CHUNK_PIXEL_DIM;
             int physicsStep = Mathf.Max(1, chunkPixelDim / FALLING_CHUNK_TARGET_CELLS);
             int physicsCells = chunkPixelDim / physicsStep;
 
@@ -3525,7 +3386,7 @@ namespace slash_DTP
             chunksY = Mathf.Max(1, Mathf.CeilToInt((float)spriteH / chunkPixelDim));
             physicsStepForRebuild = physicsStep;
 
-            rb.bodyType = RigidbodyType2D.Kinematic;
+            rb.bodyType = RigidbodyType2D.Static;
             // Auto-merge depends on OnCollisionStay2D firing every fixed step. Sleeping
             // rigidbodies stop receiving collision callbacks, which prevents settled
             // chunks from ever reaching REST_DURATION_TO_MERGE.
@@ -3535,46 +3396,19 @@ namespace slash_DTP
             InitMarchingSquaresBuffers(physicsCells);
             CreateChunks();
 
-            // VISUAL SUB-CHUNKS FOR LARGE FALLING CHUNKS
-            // When the chunk is big enough that a full tex.Apply costs >a few ms,
-            // subdivide it into visualChunkSize-sized sub-textures (same scheme as
-            // mainland). Per-dig only the dirty sub-chunk uploads (~256KB) instead
-            // of the full chunk (~64MB for 4096^2).
-            // Use deferred upload — skip the per-sub-chunk bulk pixel
-            // copy + tex.Apply at creation (was costing 99ms max per spawn).
-            // Each sub-chunk is marked fully dirty; ApplyVisuals catches up over
-            // multiple frames. The parent SpriteRenderer stays visible during
-            // catchup so the chunk doesn't disappear, then is disabled by
-            // ApplyVisuals once dirtyVisualsList drains.
-            // Phase 26 (Option α): falling chunks ALWAYS use the parent
-            // SpriteRenderer's single Texture2D — never visual sub-chunks. The
-            // previous size-gate (>512px → sub-chunks) is removed because deep
-            // profile showed CreateVisualChunks costs 5-35ms (Median 19.52ms) per
-            // big-island spawn, which dwarfed the per-frame Apply savings sub-
-            // chunks were meant to provide. Single full tex.Apply on a 1024²
-            // texture is ~3ms — much cheaper than the sub-chunk creation overhead.
-            // Mainland still uses sub-chunks (CreateVisualChunks called once at
-            // scene Init). Falling chunks rely on Phase 16's pooled fallingTex and
-            // ApplyVisuals's visualChunks==null branch (`tex.Apply(false)`).
-            // FALLING_VISUAL_CHUNK_MIN_DIM constant is no longer referenced; left
-            // in place as a tombstone. _deferredParentDisable is permanently false.
+            // Detached pieces use one sprite. Only mainland terrain uses tiled uploads.
             if (!spriteRend.enabled) spriteRend.enabled = true;
             if (visualChunks != null) DestroyFallingVisualChunks();
-            _deferredParentDisable = false;
 
-            // defer initial rebuild via the throttled mechanism. Was a
-            // single chunkSignatures[0]=-1 + RebuildChunk(0,0) call. With multi-
-            // chunk grids (up to 8x8=64 chunks for 4096²), a synchronous rebuild
-            // would cost ~100-130ms at spawn. Instead, mark all chunks dirty and
-            // let LateUpdate's throttled rebuild process them at maxRebuildsPerFrame
-            // over several frames. Physics activation (rb.simulated=true) waits
-            // for the new chunk's own chunks to finish — see the pendingPhysics-
-            // Activations check in LateUpdate.
+            // Build real paths progressively while the piece is static.
             int totalLogicalChunks = chunksX * chunksY;
             for (int i = 0; i < totalLogicalChunks; i++)
             {
                 chunkSignatures[i] = -1;  // sentinel: skip hash, rebuild on next pass
-                FlagChunkDirty(i);        // adds to dirtyChunksList for throttled rebuild
+                // CreateChunks already wiped pooled paths. A native-detail retry
+                // uses a different grid and must visit every cell.
+                if (fullDetail || _initialColliderCells[i] != 0) FlagChunkDirty(i);
+                else chunkColliders[i].enabled = false;
             }
         }
 
@@ -3582,7 +3416,7 @@ namespace slash_DTP
         /// Lightweight init for micro-debris (≤100 pixels). 
         /// </summary>
         // --- STRIKE 2: UPDATED SIGNATURE ---
-        private void SetupAsBoxDebris(NativeArray<int> activeLocalPixels, int pixelCount, int spriteW, int spriteH)
+        private void SetupAsBoxDebris(int pixelCount, int spriteW, int spriteH)
         {
             if (spriteRend == null) spriteRend = GetComponent<SpriteRenderer>();
             if (rb == null) rb = GetComponent<Rigidbody2D>();
@@ -3610,24 +3444,9 @@ namespace slash_DTP
             Vector2 spriteWorldSize = new Vector2(texWidth, texHeight) / ppu;
             spriteMin = -Vector2.Scale(spriteWorldSize, pivotNorm);
 
-            // --- STRIKE 2: BULLETPROOF MICRO-DEBRIS ---
-            int totalPixels = texWidth * texHeight;
-            if (!solidMap.IsCreated || solidMap.Length < totalPixels)
-            {
-                if (solidMap.IsCreated) solidMap.Dispose();
-                solidMap = new NativeArray<byte>(totalPixels, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            }
-            new ClearByteArrayJob { arr = solidMap, length = totalPixels }.Run();
-
             currentSolidPixels = pixelCount;
-            new PopulateFallingSolidMapJob
-            {
-                activeLocalPixels = activeLocalPixels,
-                solidMap = solidMap,
-                pixelCount = pixelCount,
-            }.Run();
 
-            rb.bodyType = RigidbodyType2D.Kinematic;
+            rb.bodyType = RigidbodyType2D.Static;
             rb.sleepMode = RigidbodySleepMode2D.NeverSleep;
 
             chunksX = 1;
@@ -3641,30 +3460,32 @@ namespace slash_DTP
             canDig = false;
         }
 
+        private bool CanScheduleIslandScan(int frame)
+        {
+            return pendingScans.Count > 0 && !_hasPendingDetection && !_globalBfsInFlight &&
+                   (!debounceIslandDetection || frame - _lastDigFrame >= DETECT_DEBOUNCE_FRAMES);
+        }
+
+        // A running job sees a frozen map. If later digs touched this piece,
+        // retry against the live map instead of extracting already erased pixels.
+        private bool IslandStillIntact(int count)
+        {
+            if (pendingScans.Count == _pendingScansNative.Length) return true;
+            for (int i = 0; i < count; i++)
+                if (solidMap[_bfsOutputBuffer[i]] == 0) return false;
+            return true;
+        }
+
         void LateUpdate()
         {
+            // This object now holds only the old collider. Its pixels have moved.
+            if (_weldTarget != null) return;
+
             // Drain Init queued by ExtractAndSpawnIsland last frame. Splits the
             // spawn pipeline so heavy CreateChunks work doesn't combine with
             // extraction in the same frame. Runs first so the new chunk has valid
             // solidMap / chunkObjects state before anything else touches it.
             ProcessPendingInit();
-
-            // Self-activation safety net. A spawned chunk normally gets rb.simulated=true
-            // from its SPAWNER's pendingPhysicsActivations loop. If that spawner was pooled
-            // before activating us (e.g. a falling chunk that spawned this sub-chunk then
-            // merged away), we'd be stranded out of the physics world — unable to fall,
-            // collide, or be dug. The spawner's own safety fires within ~30 frames, so this
-            // longer grace only ever rescues genuine orphans.
-            if (!IsMainland && rb != null && !rb.simulated && !_hasPendingInit)
-            {
-                if (++_activationGrace > 90) rb.simulated = true;
-            }
-            else
-            {
-                _activationGrace = 0;
-            }
-
-            reusableNewIslands.Clear();
 
             // Complete last frame's async BFS and process any detected floating
             // island. Done before the early-out so a quiet frame can still spawn a
@@ -3675,7 +3496,7 @@ namespace slash_DTP
                 // synchronously, which could stall the main thread while a falling
                 // chunk's BFS scans millions of pixels. If still running, defer a
                 // frame (detection latency +1-3 frames, imperceptible). Wait on the
-                // GLOBAL handle, not _myBfsHandle: the job chain and islandPixelBuffer
+                // GLOBAL handle, not _myBfsHandle: visit IDs and the flood stack
                 // are shared across instances, so we must avoid racing in-flight jobs.
                 if (!_globalBfsHandle.IsCompleted)
                 {
@@ -3688,7 +3509,11 @@ namespace slash_DTP
                     _hasPendingDetection = false;
                     _globalBfsInFlight = false;
                     currentSearchId = _myBfsResult[0];
-                    if (_myBfsResult[1] == 1)
+                    if (!enableIslandFalling)
+                    {
+                        pendingScans.Clear();
+                    }
+                    else if (_myBfsResult[1] == 1)
                     {
                         int detectedCount = _myBfsResult[2];
                         int minX = _myBfsResult[3];
@@ -3699,35 +3524,28 @@ namespace slash_DTP
                         // here causes IndexOutOfRange in ExtractAndSpawnIsland, which
                         // can compound into native crashes from in-flight Burst jobs.
                         int outBufLen = _bfsOutputBuffer.IsCreated ? _bfsOutputBuffer.Length : 0;
-                        int ipBufLen = islandPixelBuffer.IsCreated ? islandPixelBuffer.Length : 0;
                         bool valid =
                             detectedCount > 0 &&
                             detectedCount <= outBufLen &&
-                            detectedCount <= ipBufLen &&
                             minX >= 0 && maxX < texWidth && minX <= maxX &&
                             minY >= 0 && maxY < texHeight && minY <= maxY;
                         if (!valid)
                         {
                             Debug.LogWarning($"[Phase5] Skipping invalid detection result: " +
-                                $"count={detectedCount} bufOut={outBufLen} bufIsl={ipBufLen} " +
+                                $"count={detectedCount} bufOut={outBufLen} " +
                                 $"bbox=[{minX},{maxX}]x[{minY},{maxY}] tex={texWidth}x{texHeight} " +
                                 $"isMainland={IsMainland} solidPx={currentSolidPixels}");
-                            pendingScans.Clear();
+                            pendingScans.RemoveRange(0, _pendingScansNative.Length);
                         }
-                        else
+                        else if (IslandStillIntact(detectedCount))
                         {
                             islandMinX = minX; islandMaxX = maxX;
                             islandMinY = minY; islandMaxY = maxY;
-                            NativeArray<int>.Copy(_bfsOutputBuffer, 0, islandPixelBuffer, 0, detectedCount);
                             islandPixelCount = detectedCount;
-                            // Debounced: detection runs only after the cut has PAUSED for
-                            // DETECT_DEBOUNCE_FRAMES, so this floating region is final — extract it.
-                            // pendingScans are retained so the next frame re-scans and drains the
-                            // next detached piece; cleared once a batch finds nothing floating.
+                            // Retain boundaries to find the next piece on the next pass.
                             try
                             {
-                                GameObject newIsland = ExtractAndSpawnIsland();
-                                if (newIsland != null) reusableNewIslands.Add(newIsland);
+                                ExtractAndSpawnIsland(_bfsOutputBuffer);
                             }
                             catch (System.Exception ex)
                             {
@@ -3739,15 +3557,15 @@ namespace slash_DTP
                     }
                     else
                     {
-                        pendingScans.Clear(); // no floating island left — drain complete
+                        // Digs queued while the job ran were absent from its snapshot.
+                        pendingScans.RemoveRange(0, _pendingScansNative.Length);
                     }
                 } // end of Phase 14 IsCompleted else
             }
 
             // --- THE PIPELINE CHOKE FIX ---
             // We must update the engine if there is damage OR if a merge dirtied the arrays!
-            // also continue if a detection just spawned an island this frame.
-            if (pendingDamage.Count == 0 && dirtyChunksList.Count == 0 && dirtyVisualsList.Count == 0 && reusableNewIslands.Count == 0 && pendingScans.Count == 0) return;
+            if (pendingDamage.Count == 0 && dirtyChunksList.Count == 0 && dirtyVisualsList.Count == 0 && pendingScans.Count == 0) return;
 
             if (currentSearchId > int.MaxValue - 1000000)
             {
@@ -3777,26 +3595,9 @@ namespace slash_DTP
             // --- OPTIMIZATION 3.7 & TASK 2: LOCALIZED BRESENHAM SCANNING ---
             if (enableIslandFalling)
             {
-                // ASYNC BATCHED BFS (mainland AND falling chunks)
-                // All instances use the async path. Falling chunks running sync
-                // would force _globalBfsHandle.Complete() on the main thread,
-                // negating the async benefit and causing massive lag whenever the
-                // player digs into a carved-off chunk while mainland's BFS is in
-                // flight. Async + JobHandle chaining serializes them safely.
-                // Detection latency: 1 frame (~8ms at 120fps). Imperceptible.
-                // _bfsOutputBuffer size: maxPhysicsPixels for mainland (the BFS
-                // budget cap), currentSolidPixels for falling chunks (their own
-                // size — smaller, saves memory).
-                if (pendingScans.Count > 0 && Time.frameCount - _lastDigFrame >= DETECT_DEBOUNCE_FRAMES && !_hasPendingDetection && !_globalBfsInFlight)
+                // Mainland and falling chunks share one set of BFS scratch buffers.
+                if (CanScheduleIslandScan(Time.frameCount))
                 {
-                    // gate scheduling on _hasPendingDetection. Only one BFS
-                    // in flight at a time. Replaces Phase 13's blunt every-15-frames
-                    // throttle. Now: BFS reschedules immediately when the previous
-                    // one finishes (1-3 frames later for huge falling chunks). New
-                    // digs during in-flight BFS are dropped from THIS scan, but the
-                    // NEXT BFS naturally picks up any disconnected pieces because
-                    // its perimeter walk + flood fill detects all current fragments,
-                    // not just ones from the most recent dig.
                     if (!_pendingScansNative.IsCreated)
                     {
                         _pendingScansNative = new NativeList<PendingScanRequest>(64, Allocator.Persistent);
@@ -3805,7 +3606,8 @@ namespace slash_DTP
                     {
                         _myBfsResult = new NativeArray<int>(7, Allocator.Persistent, NativeArrayOptions.ClearMemory);
                     }
-                    int bufferSize = IsMainland ? maxPhysicsPixels : Mathf.Max(currentSolidPixels + 1024, 1024);
+                    int bufferSize = Mathf.Min(texWidth * texHeight,
+                        IsMainland ? maxPhysicsPixels : Mathf.Max(currentSolidPixels + 1024, 1024));
                     if (!_bfsOutputBuffer.IsCreated || _bfsOutputBuffer.Length < bufferSize)
                     {
                         if (_bfsOutputBuffer.IsCreated) _bfsOutputBuffer.Dispose();
@@ -3828,22 +3630,16 @@ namespace slash_DTP
                     // Freeze solidMap so the async flood traverses a stable graph. Safe to
                     // overwrite here: dispatch is gated on !_globalBfsInFlight, so the prior
                     // flood has finished reading it. The live solidMap keeps being dug.
-                    if (!_bfsSolidSnapshot.IsCreated || _bfsSolidSnapshot.Length < solidMap.Length)
-                    {
-                        if (_bfsSolidSnapshot.IsCreated) _bfsSolidSnapshot.Dispose();
-                        _bfsSolidSnapshot = new NativeArray<byte>(solidMap.Length, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-                    }
-                    NativeArray<byte>.Copy(solidMap, _bfsSolidSnapshot, solidMap.Length);
+                    RefreshIslandSnapshot();
 
                     var job = new BatchedScanAndBfsJob
                     {
                         solidMap = _bfsSolidSnapshot,
                         pixelVisitId = pixelVisitId,
                         floodStack = floodStack,
-                        islandPixelBuffer = islandPixelBuffer,
+                        islandPixelBuffer = _bfsOutputBuffer,
                         pendingScans = _pendingScansNative.AsArray(),
                         pendingScanCount = _pendingScansNative.Length,
-                        outputBuffer = _bfsOutputBuffer,
                         result = _myBfsResult,
                         texWidth = texWidth,
                         texHeight = texHeight,
@@ -3865,7 +3661,8 @@ namespace slash_DTP
             }
             else
             {
-                pendingScans.Clear(); // feature off: don't accumulate
+                // Keep the submitted prefix until the active job has completed.
+                if (!_hasPendingDetection) pendingScans.Clear();
             }
 
             ApplyVisuals();
@@ -3890,7 +3687,10 @@ namespace slash_DTP
             // maxRebuildsPerFrame=16 with chunkSize=256, expect 2 batch dispatches
             // per frame, ~3-4× wall-clock speedup on the marching-squares portion
             // and elimination of ~0.5ms × 5 = 2.5ms of per-rebuild dispatch overhead.
-            int budget = maxRebuildsPerFrame;
+            bool hasWelds = _weldSupports != null && _weldSupports.Count != 0;
+            bool urgent = hasWelds || _pendingRemovals != 0 || _awaitingSpawn;
+            int held = hasWelds || _pendingRemovals != 0 ? PrioritizeColliderWork() : 0;
+            int budget = urgent ? Mathf.Max(1, maxRebuildsPerFrame) : maxRebuildsPerFrame;
             long timeBudgetTicks = rebuildBudgetMs > 0f
                 ? (long)(rebuildBudgetMs * System.Diagnostics.Stopwatch.Frequency / 1000.0)
                 : long.MaxValue;
@@ -3905,10 +3705,10 @@ namespace slash_DTP
             float rebuildPixToWorld = rebuildStep * rebuildInvPpu;
             float rebuildTraceWorldScale = 0.5f * rebuildPixToWorld;
             float rebuildTraceWorldOffset = -rebuildPixToWorld;
-            float rebuildBaseTol = IsMainland ? mainlandSimplifyTolerance : simplifyTolerance;
+            float rebuildBaseTol = IsMainland ? mainlandSimplifyTolerance : (_retriedOutline ? 0.1f : simplifyTolerance);
             float rebuildWorldTol = rebuildBaseTol * rebuildPixToWorld;
 
-            while (budget > 0 && dirtyChunksList.Count > 0)
+            while (budget > 0 && dirtyChunksList.Count > held)
             {
                 // ===== FILL THE BATCH =====
                 // Drain up to REBUILD_BATCH_SIZE truly-dirty entries off the list.
@@ -3918,12 +3718,12 @@ namespace slash_DTP
                 s_pmRebuild_Fill.Begin();
 #endif
                 int batchCount = 0;
-                while (batchCount < REBUILD_BATCH_SIZE && budget > 0 && dirtyChunksList.Count > 0)
+                while (batchCount < REBUILD_BATCH_SIZE && budget > 0 && dirtyChunksList.Count > held)
                 {
                     int last = dirtyChunksList.Count - 1;
                     int idx = dirtyChunksList[last];
                     dirtyChunksList.RemoveAt(last);
-                    if (!isChunkDirty[idx]) continue;
+                    if (_colliderWork[idx] == ColliderWork.Clean) continue;
                     chunkIndicesB[batchCount] = idx;
                     prevSignaturesB[batchCount] = chunkSignatures[idx];
                     batchCount++;
@@ -4021,7 +3821,7 @@ namespace slash_DTP
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                         s_pmRebuild_Fallback.End();
 #endif
-                        isChunkDirty[idx] = false;
+                        FinishColliderRebuild(idx);
                         continue;
                     }
 
@@ -4031,109 +3831,182 @@ namespace slash_DTP
                     if (outSignatureChangedB[slot] == 0)
                     {
                         // Signature matched — chunk hasn't changed since last rebuild.
-                        isChunkDirty[idx] = false;
+                        FinishColliderRebuild(idx);
                         continue;
                     }
 
                     // Apply simplified contours to the PolygonCollider2D for this chunk.
                     ApplyParallelRebuildResult(slot, idx);
-                    isChunkDirty[idx] = false;
+                    FinishColliderRebuild(idx);
                 }
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 s_pmRebuild_PostPass.End();
 #endif
 
                 // Bail if we've burned the time budget. The remaining dirty chunks
-                // stay flagged in dirtyChunksList and isChunkDirty[]; LateUpdate
+                // stay flagged in dirtyChunksList and _colliderWork[]; LateUpdate
                 // will pick them up next frame.
                 if ((System.Diagnostics.Stopwatch.GetTimestamp() - rebuildStartTicks) >= timeBudgetTicks)
                     break;
             }
 
-            // --- PROCESS PENDING PHYSICS ACTIVATIONS ---
-            // MOVED TO FixedUpdate() - was causing 1-frame delay where chunks had no collision
-            // See FixedUpdate() below
-        }
-
-        // ADDED: Process physics activations in FixedUpdate so colliders are active BEFORE physics runs
-        void FixedUpdate()
-        {
-            if (!IsMainland) return;
-
-            // For each falling chunk spawned this/recent frame, check whether all its
-            // spawn-area chunks have been rebuilt by the throttled loop. When clean,
-            // re-enable Box2D simulation so the chunk starts falling.
-            for (int i = pendingPhysicsActivations.Count - 1; i >= 0; i--)
+            if (hasWelds) RetireWeldSupports();
+            if (_awaitingSpawn && dirtyChunksList.Count == 0)
             {
-                var pp = pendingPhysicsActivations[i];
-
-                // Defensive: if the chunk got destroyed/pooled before activation, drop it.
-                if (pp.dt == null || pp.dt.rb == null || !pp.dt.gameObject.activeInHierarchy)
+                if (HasSpawnShape())
                 {
-                    pendingPhysicsActivations.RemoveAt(i);
-                    continue;
+                    ReleaseSpawnCover();
                 }
-
-                bool allClean = true;
-                for (int rcy = pp.rcy0; rcy <= pp.rcy1 && allClean; rcy++)
+                else if (currentSolidPixels <= 0)
                 {
-                    for (int rcx = pp.rcx0; rcx <= pp.rcx1; rcx++)
-                    {
-                        if (isChunkDirty[rcx + rcy * chunksX]) { allClean = false; break; }
-                    }
+                    // A second cut erased the whole piece before its first physics step.
+                    ReleaseSpawnCover();
+                    _awaitingSpawn = false;
+                    Destroy(spriteRend.sprite);
+                    Destroy(tex);
+                    Destroy(gameObject);
                 }
-                // also wait for the new falling chunk's OWN chunks to
-                // finish their initial rebuild. With multi-chunk falling chunks
-                // (chunkSize=512), the throttled rebuild on the new chunk's
-                // instance processes its 1-64 logical chunks over several frames.
-                // Activating physics before they're rebuilt would mean the chunk
-                // has no collider and falls through mainland.
-                // with deferred Init, isChunkDirty may be null in the
-                // spawn frame (Init runs in the chunk's next LateUpdate via
-                // ProcessPendingInit). Gate on isChunkDirty != null too — null
-                // means Init hasn't run yet, must wait.
-                if (allClean)
+                else if (!_retriedOutline && !_pendingInitIsBoxDebris)
                 {
-                    if (pp.dt.isChunkDirty == null)
-                    {
-                        allClean = false;
-                    }
-                    else
-                    {
-                        bool[] dirty = pp.dt.isChunkDirty;
-                        for (int j = 0; j < dirty.Length; j++)
-                        {
-                            if (dirty[j]) { allClean = false; break; }
-                        }
-                    }
-                }
-
-                pp.safetyFrames--;
-                if (allClean || pp.safetyFrames <= 0)
-                {
-                    pp.dt.rb.simulated = true;
-                    pendingPhysicsActivations.RemoveAt(i);
+                    // Sampling every fourth pixel can miss a thin island entirely.
+                    // Retry once at native resolution, still using bounded 128-cell jobs.
+                    _retriedOutline = true;
+                    _gridGeneration++;
+                    _pendingRemovals = 0;
+                    _removals = null;
+                    InitializeAsFallingChunkSingle(currentSolidPixels, texWidth, texHeight, true);
                 }
                 else
                 {
-                    pendingPhysicsActivations[i] = pp;
+                    // Retain static cover if Unity rejected even the full-detail outline.
+                    Debug.LogWarning("[DTP] No collider shape after rebuilding. Keeping the piece static.", this);
                 }
             }
+        }
 
-            if (enableIslandFalling)
+        private void FinishColliderRebuild(int idx)
+        {
+            _colliderWork[idx] = ColliderWork.Clean;
+            if (_pendingRemovals != 0 && _removals[idx].since != 0)
             {
-                foreach (GameObject island in reusableNewIslands)
-                {
-                    Rigidbody2D rb = island.GetComponent<Rigidbody2D>();
-                    if (rb != null) rb.bodyType = RigidbodyType2D.Dynamic;
-                }
+                _removals[idx] = default;
+                _pendingRemovals--;
             }
+        }
+
+        // The rebuild batch pops from the end: held cells first in the list,
+        // ordinary edits in the middle, ready handovers at the end.
+        private int PrioritizeColliderWork()
+        {
+            int held = 0, tail = dirtyChunksList.Count - 1;
+            for (int i = 0; i <= tail;)
+            {
+                int idx = dirtyChunksList[i];
+                var removal = _pendingRemovals != 0 ? _removals[idx] : default;
+                if (removal.holds > 0)
+                {
+                    dirtyChunksList[i++] = dirtyChunksList[held];
+                    dirtyChunksList[held++] = idx;
+                }
+                else if (removal.since != 0 || _colliderWork[idx] == ColliderWork.Weld)
+                {
+                    dirtyChunksList[i] = dirtyChunksList[tail];
+                    dirtyChunksList[tail--] = idx;
+                }
+                else i++;
+            }
+            return held;
+        }
+
+        private bool AwaitingWeldPaths(WeldSupport support)
+        {
+            foreach (int idx in support.cells)
+                if (_colliderWork[idx] == ColliderWork.Weld) return true;
+            return false;
+        }
+
+        private void RetireWeldSupports()
+        {
+            for (int i = _weldSupports.Count - 1; i >= 0; i--)
+            {
+                var support = _weldSupports[i];
+                var piece = support.piece;
+                if (piece != null && piece._weldTarget == this)
+                {
+                    if (AwaitingWeldPaths(support)) continue;
+                    piece.gameObject.SetActive(false);
+                    piece._weldTarget = null;
+                    islandPool.Enqueue(piece.gameObject);
+                }
+                _weldSupports.RemoveAt(i);
+            }
+        }
+
+        private bool HasSpawnSource => _spawnSource != null &&
+            _spawnSource._gridGeneration == _sourceGeneration;
+
+        private void ReleaseSpawnCover()
+        {
+            if (!_holdsCover) return;
+            _holdsCover = false;
+            if (!HasSpawnSource) return;
+            foreach (int idx in _sourceCells)
+                _spawnSource._removals[idx].holds--;
+        }
+
+        private bool SourceReady()
+        {
+            if (!HasSpawnSource || !_spawnSource.gameObject.activeInHierarchy) return true;
+            foreach (int idx in _sourceCells)
+            {
+                var cell = _spawnSource._removals[idx];
+                if (cell.since == 0 || cell.since > _spawnFrame + 1) continue;
+                // Never fall through a retained mainland surface. Only a moving
+                // parent's queue may time out, in rendered frames, not fixed steps.
+                if (_spawnSource.IsMainland || _spawnSource.rb == null ||
+                    _spawnSource.rb.bodyType != RigidbodyType2D.Dynamic ||
+                    Time.frameCount - _spawnFrame < 4) return false;
+            }
+            return _spawnSource._weldTarget == null;
+        }
+
+        private bool HasSpawnShape()
+        {
+            if (_pendingInitIsBoxDebris)
+            {
+                var box = GetComponent<BoxCollider2D>();
+                return box != null && box.enabled && box.shapeCount > 0;
+            }
+            for (int i = 0; i < chunksX * chunksY; i++)
+            {
+                var pc = chunkColliders[i];
+                if (pc != null && pc.enabled && pc.shapeCount > 0) return true;
+            }
+            return false;
+        }
+
+        void FixedUpdate()
+        {
+            if (!_awaitingSpawn || _hasPendingInit || rb == null || dirtyChunksList.Count != 0) return;
+            if (!HasSpawnShape()) return;
+            ReleaseSpawnCover();
+            if (!SourceReady()) return;
+
+            _awaitingSpawn = false;
+            _spawnSource = null;
+            _sourceCells.Clear();
+            rb.bodyType = RigidbodyType2D.Dynamic;
+            rb.interpolation = chunkInterpolation;
+            rb.linearVelocity = _spawnVelocity;
+            rb.angularVelocity = _spawnSpin;
+            _restTimer = 0f;
+            _lastRestPos = transform.position;
         }
 
         #region Physics & Merging
         void OnCollisionEnter2D(Collision2D collision)
         {
-            if (!enableImpactWelding || isMerging) return;
+            if (_awaitingSpawn || !enableImpactWelding || isMerging) return;
 
             if (this.rb != null && this.rb.bodyType != RigidbodyType2D.Kinematic)
             {
@@ -4188,7 +4061,7 @@ namespace slash_DTP
 
         void OnCollisionStay2D(Collision2D collision)
         {
-            if (!enableImpactWelding || isMerging) return;
+            if (_awaitingSpawn || !enableImpactWelding || isMerging) return;
             if (this.rb == null || this.rb.bodyType == RigidbodyType2D.Kinematic) return;
 
             // Rest detection: a chunk is "at rest" only when its velocity is low AND
@@ -4352,7 +4225,7 @@ namespace slash_DTP
 
         void OnBecameVisible()
         {
-            if (IsMainland) return;
+            if (IsMainland || isMerging || _awaitingSpawn) return;
             if (rb == null) return;
             if (rb.bodyType == RigidbodyType2D.Dynamic) return;
             rb.bodyType = RigidbodyType2D.Dynamic;
@@ -4393,6 +4266,7 @@ namespace slash_DTP
         // during iteration; OnDestroy/StampAndDestroy do so explicitly).
         private void WakeUp()
         {
+            if (_awaitingSpawn || isMerging) return;
             if (rb != null) rb.bodyType = RigidbodyType2D.Dynamic;
             _restTimer = 0f;
         }
@@ -4424,13 +4298,9 @@ namespace slash_DTP
                 this.rb.angularVelocity = 0f;
             }
 
-            GetComponentsInChildren<Collider2D>(true, sCollScratch);
-            for (int i = 0; i < sCollScratch.Count; i++)
-            {
-                var coll = sCollScratch[i];
-                if (coll != null) coll.enabled = false;
-            }
-            sCollScratch.Clear();
+            // Keep the existing shapes on the kinematic body throughout embedding.
+            // Disabling them here lets other bodies fall through before stamping.
+            _sleptChunks.Remove(this);
 
             // --- SETTLED MERGE FAST-PATH ---
             // Auto-merge from OnCollisionStay2D passes impactSpeed = 0. For these
@@ -4440,51 +4310,59 @@ namespace slash_DTP
             // produced the "way deep" embeds. Stamp at the current rest position.
             if (impactSpeed == 0f)
             {
-                yield return null; // let collider-disable propagate one frame
-                                   // throttle to MAX_MERGES_PER_FRAME globally. Multiple
-                                   // simultaneous settled merges cascade in one frame otherwise.
-                while (true)
+                yield return null; // leave the collision callback before stamping
+            }
+            else
+            {
+                float baselineEmbed = 1.5f / ppu;
+                float kineticEmbed = 0f;
+                if (impactSpeed > minEmbedVelocity)
                 {
-                    if (Time.frameCount != _lastMergeFrame) { _lastMergeFrame = Time.frameCount; _mergesThisFrame = 0; }
-                    if (_mergesThisFrame < MAX_MERGES_PER_FRAME) { _mergesThisFrame++; break; }
+                    kineticEmbed = (impactSpeed - minEmbedVelocity) * (embedMultiplier / ppu);
+                }
+
+                // --- THE BURIAL FIX ---
+                // Prevent small chunks from embedding completely underground and vanishing
+                float chunkHeight = spriteRend.bounds.size.y;
+                float chunkWidth = spriteRend.bounds.size.x;
+                float minDimension = Mathf.Min(chunkWidth, chunkHeight);
+                float maxSafeEmbed = minDimension * 0.5f;
+
+                float requestedEmbed = Mathf.Min(baselineEmbed + kineticEmbed, maxEmbedPixels / ppu);
+                float finalEmbed = Mathf.Min(requestedEmbed, maxSafeEmbed);
+
+                Vector3 startPos = transform.position;
+                Vector3 endPos = startPos + (Vector3)(impactDirection * finalEmbed);
+
+                float elapsed = 0f;
+                while (elapsed < mergeDuration)
+                {
+                    transform.position = Vector3.Lerp(startPos, endPos, elapsed / mergeDuration);
+                    elapsed += Time.deltaTime;
                     yield return null;
                 }
-                targetTerrain.MergeChunk(this);
-                yield break;
+
+                transform.position = endPos;
             }
 
-            float baselineEmbed = 1.5f / ppu;
-            float kineticEmbed = 0f;
-            if (impactSpeed > minEmbedVelocity)
-            {
-                kineticEmbed = (impactSpeed - minEmbedVelocity) * (embedMultiplier / ppu);
-            }
-
-            // --- THE BURIAL FIX ---
-            // Prevent small chunks from embedding completely underground and vanishing
-            float chunkHeight = spriteRend.bounds.size.y;
-            float chunkWidth = spriteRend.bounds.size.x;
-            float minDimension = Mathf.Min(chunkWidth, chunkHeight);
-            float maxSafeEmbed = minDimension * 0.5f;
-
-            float requestedEmbed = Mathf.Min(baselineEmbed + kineticEmbed, maxEmbedPixels / ppu);
-            float finalEmbed = Mathf.Min(requestedEmbed, maxSafeEmbed);
-
-            Vector3 startPos = transform.position;
-            Vector3 endPos = startPos + (Vector3)(impactDirection * finalEmbed);
-
-            float elapsed = 0f;
-            while (elapsed < mergeDuration)
-            {
-                transform.position = Vector3.Lerp(startPos, endPos, elapsed / mergeDuration);
-                elapsed += Time.deltaTime;
-                yield return null;
-            }
-
-            transform.position = endPos;
-            // throttle to MAX_MERGES_PER_FRAME globally.
+            // Give an in-flight scan up to two rendered frames to finish
+            // before taking a global merge slot. The body retains its cover.
+            int waitStart = Time.frameCount;
             while (true)
             {
+                if (targetTerrain == null || !targetTerrain.isActiveAndEnabled)
+                {
+                    isMerging = false;
+                    if (rb != null) rb.bodyType = RigidbodyType2D.Dynamic;
+                    yield break;
+                }
+                if (Time.frameCount - waitStart < 2 &&
+                    (targetTerrain._hasPendingDetection || _hasPendingDetection) &&
+                    !_globalBfsHandle.IsCompleted)
+                {
+                    yield return null;
+                    continue;
+                }
                 if (Time.frameCount != _lastMergeFrame) { _lastMergeFrame = Time.frameCount; _mergesThisFrame = 0; }
                 if (_mergesThisFrame < MAX_MERGES_PER_FRAME) { _mergesThisFrame++; break; }
                 yield return null;
@@ -4508,6 +4386,9 @@ namespace slash_DTP
             // Also process any pending detection result so we don't lose it.
             if (_hasPendingDetection)
             {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                using var drainScope = s_pmStamp_Drain.Auto();
+#endif
                 // Drain the entire chain — same reasoning as the LateUpdate block.
                 _globalBfsHandle.Complete();
                 _hasPendingDetection = false;
@@ -4521,30 +4402,26 @@ namespace slash_DTP
                     int minY = _myBfsResult[5];
                     int maxY = _myBfsResult[6];
                     int outBufLen = _bfsOutputBuffer.IsCreated ? _bfsOutputBuffer.Length : 0;
-                    int ipBufLen = islandPixelBuffer.IsCreated ? islandPixelBuffer.Length : 0;
                     bool valid =
                         detectedCount > 0 &&
                         detectedCount <= outBufLen &&
-                        detectedCount <= ipBufLen &&
                         minX >= 0 && maxX < texWidth && minX <= maxX &&
                         minY >= 0 && maxY < texHeight && minY <= maxY;
-                    if (valid)
+                    if (valid && enableIslandFalling && IslandStillIntact(detectedCount))
                     {
                         islandMinX = minX; islandMaxX = maxX;
                         islandMinY = minY; islandMaxY = maxY;
-                        NativeArray<int>.Copy(_bfsOutputBuffer, 0, islandPixelBuffer, 0, detectedCount);
                         islandPixelCount = detectedCount;
                         try
                         {
-                            GameObject newIsland = ExtractAndSpawnIsland();
-                            if (newIsland != null) reusableNewIslands.Add(newIsland);
+                            ExtractAndSpawnIsland(_bfsOutputBuffer);
                         }
                         catch (System.Exception ex)
                         {
                             Debug.LogError($"[Phase5/Merge] ExtractAndSpawnIsland threw: {ex.GetType().Name}: {ex.Message}");
                         }
                     }
-                    else
+                    else if (!valid)
                     {
                         Debug.LogWarning($"[Phase5/Merge] Skipping invalid detection: count={detectedCount} bbox=[{minX},{maxX}]x[{minY},{maxY}] tex={texWidth}x{texHeight}");
                     }
@@ -4639,7 +4516,7 @@ namespace slash_DTP
 
             if (!_mergeParticles.IsCreated)
             {
-                _mergeParticles = new NativeList<MergeParticleEvent>(4096, Allocator.Persistent);
+                _mergeParticles = new NativeList<MergeParticleEvent>(MAX_PARTICLES_PER_MERGE, Allocator.Persistent);
             }
             else
             {
@@ -4650,12 +4527,25 @@ namespace slash_DTP
                 _mergeResult = new NativeArray<int>(5, Allocator.Persistent, NativeArrayOptions.ClearMemory);
             }
 
+            int physicsCount = chunksX * chunksY;
+            int stampCount = physicsCount + (visualChunks == null ? 0 : visualChunksX * visualChunksY);
+            if (!_stampCells.IsCreated || _stampCells.Length < stampCount)
+            {
+                if (_stampCells.IsCreated) _stampCells.Dispose();
+                _stampCells = new NativeArray<byte>(stampCount, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+            }
+            else new ClearByteArrayJob { arr = _stampCells, length = stampCount }.Run();
+
             var mergeJob = new MergeStampJob
             {
                 fPixels = fPixels,
                 rawPixels = this.rawPixels,
                 solidMap = this.solidMap,
                 particleEvents = _mergeParticles,
+                touched = _stampCells,
+                cellSize = chunkSize, cellsX = chunksX,
+                visualSize = visualChunkSize, visualsX = visualChunks == null ? 0 : visualChunksX,
+                visualOffset = physicsCount,
                 result = _mergeResult,
                 alphaCutoff = alphaCutoff,
                 texWidth = texWidth,
@@ -4688,6 +4578,7 @@ namespace slash_DTP
             dirtyMinY = _mergeResult[2];
             dirtyMaxY = _mergeResult[3];
             mapChanged = _mergeResult[4] == 1;
+            if (mapChanged) MarkSnapshotRows(dirtyMinY, dirtyMaxY);
 
             // Drain buffered particle events on the main thread.
             // cap per-merge emission. With particleSpawnChance ~0.05 and
@@ -4725,11 +4616,21 @@ namespace slash_DTP
                 int cy0 = Mathf.Clamp(dirtyMinY / chunkSize, 0, chunksY - 1);
                 int cy1 = Mathf.Clamp(dirtyMaxY / chunkSize, 0, chunksY - 1);
 
+                _weldSupports ??= new List<WeldSupport>(4);
+
+                // Spawn tracking is finished. Reuse its list until this piece
+                // returns to the pool, so unrelated welds cannot prolong coverage.
+                var weldCells = fallingChunk._sourceCells ??= new List<int>(8);
+                weldCells.Clear();
                 for (int cy = cy0; cy <= cy1; cy++)
                 {
                     for (int cx = cx0; cx <= cx1; cx++)
                     {
-                        FlagChunkDirty(cx + cy * chunksX);
+                        int idx = cx + cy * chunksX;
+                        if (_stampCells[idx] == 0) continue;
+                        weldCells.Add(idx);
+                        chunkSignatures[idx] = -1;
+                        FlagChunkDirty(idx, ColliderWork.Weld);
                     }
                 }
 
@@ -4745,6 +4646,7 @@ namespace slash_DTP
                         for (int vx = vx0; vx <= vx1; vx++)
                         {
                             int vIdx = vx + vy * visualChunksX;
+                            if (_stampCells[physicsCount + vIdx] == 0) continue;
                             FlagVisualDirty(vIdx);
                             var vc = visualChunks[vIdx];
                             int lx0 = Mathf.Clamp(dirtyMinX - vc.startX, 0, vc.width - 1);
@@ -4808,6 +4710,7 @@ namespace slash_DTP
                 {
                     fallingChunk._myBfsHandle.Complete();
                     fallingChunk._hasPendingDetection = false;
+                    _globalBfsInFlight = false;
                 }
                 if (fallingChunk._bfsOutputBuffer.IsCreated)
                 {
@@ -4817,7 +4720,7 @@ namespace slash_DTP
                 // CRITICAL: same leak applies to per-instance solidMap. Pool slots
                 // that ever held a 4096² chunk keep 16MB allocated. With 50 slots
                 // worst case = 800MB ghost memory → the 2.2GB consumption observed
-                // on mobile. Dispose here; reallocated fresh in InitializeAs...
+                // on mobile. Reallocate at the next extraction.
                 if (fallingChunk.solidMap.IsCreated)
                 {
                     fallingChunk.solidMap.Dispose();
@@ -4826,8 +4729,15 @@ namespace slash_DTP
                 // defensive — remove the merged-out chunk from slept
                 // registry so a re-spawn into this pool slot starts fresh.
                 _sleptChunks.Remove(fallingChunk);
-                fallingChunk.gameObject.SetActive(false);
-                islandPool.Enqueue(fallingChunk.gameObject);
+                fallingChunk.pendingDamage.Clear();
+                fallingChunk.pendingScans.Clear();
+                // The old collider remains simulated, but this piece no longer
+                // owns any pixels. Retire it after the last affected path is ready.
+                fallingChunk._weldTarget = this;
+                _weldSupports.Add(new WeldSupport
+                {
+                    piece = fallingChunk, cells = weldCells
+                });
 
                 // Merge is a discrete event — drain the visuals in one frame so the
                 // user doesn't see the merged region populate bottom-to-top via the
@@ -4839,14 +4749,7 @@ namespace slash_DTP
             }
             else
             {
-                fallingChunk.GetComponentsInChildren<Collider2D>(true, sCollScratch);
-                for (int i = 0; i < sCollScratch.Count; i++)
-                {
-                    var coll = sCollScratch[i];
-                    if (coll != null) coll.enabled = true;
-                }
-                sCollScratch.Clear();
-
+                // Nothing was stamped. Existing collider enable states are intact.
                 if (fallingChunk.rb != null) fallingChunk.rb.bodyType = RigidbodyType2D.Dynamic;
 
                 fallingChunk.isMerging = false; // Reset so it can try merging again later
@@ -4920,8 +4823,84 @@ namespace slash_DTP
 
         public void EraseCircle(Vector2 worldPos, float radius)
         {
+            if (_weldTarget != null)
+            {
+                _weldTarget.EraseCircle(worldPos, radius);
+                return;
+            }
             _lastDigFrame = Time.frameCount;
             pendingDamage.Add(new DamageEvent { pos = worldPos, radius = radius });
+        }
+
+        /// <summary>
+        /// Extend an existing dig from the previous stamp to the current pointer.
+        /// Start each stroke with EraseCircle. Keep the previous point per tool.
+        /// Spacing is a fraction of the brush radius. The endpoint keeps its size.
+        /// </summary>
+        public void ContinueDig(Vector2 from, Vector2 to, float radius,
+                                float stampSpacing = 0.5f, int maxStamps = 24)
+        {
+            QueueSegment(from, to, radius, stampSpacing, maxStamps, false);
+        }
+
+        /// <summary>
+        /// Sweep a brush over all active diggable terrain, including newly split pieces.
+        /// Pass the same point twice for the first stamp or a single tap.
+        /// </summary>
+        public static void DigAcrossTerrains(Vector2 from, Vector2 to, float radius,
+                                             float stampSpacing = 0.5f, int maxStamps = 24)
+        {
+            if (radius <= 0f) return;
+            for (int i = 0; i < activeTerrains.Count; i++)
+            {
+                var target = activeTerrains[i];
+                if (!target.canDig || (target._hasPendingInit ? target._pendingInitIsBoxDebris : !target.solidMap.IsCreated))
+                    continue;
+
+                target.QueueSegment(from, to, radius, stampSpacing, maxStamps, true);
+            }
+        }
+
+        private void QueueSegment(Vector2 from, Vector2 to, float radius,
+                                  float stampSpacing, int maxStamps, bool checkBounds)
+        {
+            if (radius <= 0f) return;
+            // Transform just the endpoints, even on a long stroke.
+            Vector2 localEnd = transform.InverseTransformPoint(to);
+            Vector2 localStart = transform.InverseTransformPoint(from);
+            float distance = (localEnd - localStart).magnitude;
+            if (!checkBounds && distance <= 1e-5f) return;
+
+            float step = radius * Mathf.Clamp(stampSpacing, 0.05f, 1f);
+            int cap = Mathf.Clamp(maxStamps, 2, 128);
+            int steps = Mathf.Clamp(Mathf.CeilToInt(distance / step), 1, cap);
+            float innerRadius = Mathf.Max(radius, distance / steps);
+
+            // Pending pieces have a bottom-left pivot. Ignore stale pooled geometry.
+            float scale = _hasPendingInit ? spriteRend.sprite.pixelsPerUnit : ppu;
+            Vector2 min = _hasPendingInit ? Vector2.zero : spriteMin;
+            int width = _hasPendingInit ? _pendingInitWidth : texWidth;
+            int height = _hasPendingInit ? _pendingInitHeight : texHeight;
+            Vector2 a = (localStart - min) * scale;
+            Vector2 b = (localEnd - min) * scale;
+            float outerPad = Mathf.CeilToInt(innerRadius * scale) + aftermathThickness + 0.5f;
+            if (checkBounds && (Mathf.Max(a.x, b.x) < -outerPad || Mathf.Max(a.y, b.y) < -outerPad ||
+                Mathf.Min(a.x, b.x) > width - 1 + outerPad || Mathf.Min(a.y, b.y) > height - 1 + outerPad))
+                return;
+
+            for (int i = 1; i <= steps; i++)
+            {
+                float t = (float)i / steps;
+                float size = i == steps ? radius : innerRadius;
+                if (checkBounds)
+                {
+                    Vector2 pixel = i == steps ? b : Vector2.LerpUnclamped(a, b, t);
+                    float pad = i == steps ? Mathf.CeilToInt(radius * scale) + aftermathThickness + 0.5f : outerPad;
+                    if (pixel.x < -pad || pixel.y < -pad || pixel.x > width - 1 + pad || pixel.y > height - 1 + pad)
+                        continue;
+                }
+                EraseCircle(i == steps ? to : Vector2.LerpUnclamped(from, to, t), size);
+            }
         }
 
         private void ProcessEraseCircle(Vector2 worldPos, float radius)
@@ -5032,6 +5011,7 @@ namespace slash_DTP
                 int dMaxX = _eraseResult[1];
                 int dMinY = _eraseResult[2];
                 int dMaxY = _eraseResult[3];
+                if (_eraseResult[5] != 0) MarkSnapshotRows(dMinY, dMaxY);
 
                 int actCxMin = Mathf.Clamp(dMinX / chunkSize, 0, chunksX - 1);
                 int actCxMax = Mathf.Clamp(dMaxX / chunkSize, 0, chunksX - 1);
@@ -5105,8 +5085,7 @@ namespace slash_DTP
             bool isFloating = DetectFloatingIsland(gx, gy);
             if (isFloating)
             {
-                GameObject newIsland = ExtractAndSpawnIsland();
-                if (newIsland != null) reusableNewIslands.Add(newIsland);
+                ExtractAndSpawnIsland(islandPixelBuffer);
             }
         }
 
@@ -5293,7 +5272,6 @@ namespace slash_DTP
             visualChunks = null;
             isVisualDirty = null;
             dirtyVisualsList.Clear();
-            _deferredParentDisable = false;
         }
 
         void ApplyVisuals()
@@ -5354,8 +5332,6 @@ namespace slash_DTP
                         int sourceIdx = (vc.startY + y) * texWidth + (vc.startX + vc.minDirtyX);
                         int destIdx = y * vc.width + vc.minDirtyX;
 
-                        // rawPixels is the canonical source (managedRawPixels removed).
-                        // NativeArray.Copy is internal-memcpy fast in both editor and release.
                         NativeArray<Color32>.Copy(rawPixels, sourceIdx, vc.pixels, destIdx, copyWidth);
                     }
 
@@ -5384,17 +5360,6 @@ namespace slash_DTP
                 }
                 // Note: do NOT call dirtyVisualsList.Clear() — overflow entries stay
                 // queued for next frame's ApplyVisuals pass.
-
-                // deferred-upload catchup complete — disable the parent
-                // SpriteRenderer that was kept visible while sub-chunks populated
-                // their first GPU upload. Once dirtyVisualsList is empty AND the
-                // flag is set, all sub-chunks have rendered correct pixels at
-                // least once, so the parent's stale image can safely be hidden.
-                if (_deferredParentDisable && dirtyVisualsList.Count == 0)
-                {
-                    if (spriteRend != null) spriteRend.enabled = false;
-                    _deferredParentDisable = false;
-                }
             }
             else
             {
@@ -5454,11 +5419,15 @@ namespace slash_DTP
                 _bfsResult = new NativeArray<int>(7, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             }
 
-            // drain any in-flight async BFS so we don't race on shared
-            // pixelVisitId / floodStack / islandPixelBuffer. In typical play this
-            // wrapper is only called by falling chunks (rare path), so the wait
-            // is essentially a no-op.
+            // Only the legacy synchronous scan needs separate scratch space.
+            // Keep it independent of an async result awaiting consumption.
             _globalBfsHandle.Complete();
+            int size = texWidth * texHeight;
+            if (!islandPixelBuffer.IsCreated || islandPixelBuffer.Length < size)
+            {
+                if (islandPixelBuffer.IsCreated) islandPixelBuffer.Dispose();
+                islandPixelBuffer = new NativeArray<int>(size, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            }
 
             new DetectFloatingIslandJob
             {
@@ -5493,16 +5462,18 @@ namespace slash_DTP
             return isFloating;
         }
 
-        GameObject ExtractAndSpawnIsland()
+        GameObject ExtractAndSpawnIsland(NativeArray<int> sourceIndices)
         {
             if (islandPixelCount == 0) return null;
 
+            // Both inline removal and island extraction clear these rows.
+            MarkSnapshotRows(islandMinY, islandMaxY);
             int evaporateThreshold = Mathf.Max(minimumPhysicsPixels, 36);
             if (islandPixelCount < evaporateThreshold)
             {
                 for (int i = 0; i < islandPixelCount; i++)
                 {
-                    int idx = islandPixelBuffer[i];
+                    int idx = sourceIndices[i];
                     rawPixels[idx] = clearColor;
                     solidMap[idx] = 0;
                 }
@@ -5548,11 +5519,12 @@ namespace slash_DTP
             {
                 fallingTex = dt._pooledTexture;
                 dt._pooledTexture = null;
-                // Reinitialize resizes the existing GPU buffer to width×height.
-                // The pixel contents are uninitialized after this, but Extract-
-                // TransformReleaseJob immediately overwrites every pixel via
-                // GetRawTextureData below, so it doesn't matter.
-                fallingTex.Reinitialize(width, height, TextureFormat.RGBA32, false);
+                if ((fallingTex.width != width || fallingTex.height != height) &&
+                    !fallingTex.Reinitialize(width, height, TextureFormat.RGBA32, false))
+                {
+                    Destroy(fallingTex);
+                    fallingTex = new Texture2D(width, height, TextureFormat.RGBA32, false);
+                }
             }
             else
             {
@@ -5560,6 +5532,18 @@ namespace slash_DTP
             }
             fallingTex.filterMode = tex.filterMode;
             NativeArray<Color32> newPixels = fallingTex.GetRawTextureData<Color32>();
+            if (!dt.solidMap.IsCreated || dt.solidMap.Length < totalNewPixels)
+            {
+                if (dt.solidMap.IsCreated) dt.solidMap.Dispose();
+                // Clear only when the bounding rectangle contains holes.
+                var options = islandPixelCount == totalNewPixels
+                    ? NativeArrayOptions.UninitializedMemory : NativeArrayOptions.ClearMemory;
+                dt.solidMap = new NativeArray<byte>(totalNewPixels, Allocator.Persistent, options);
+            }
+            else if (islandPixelCount != totalNewPixels)
+            {
+                new ClearByteArrayJob { arr = dt.solidMap, length = totalNewPixels }.Run();
+            }
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             s_pmExtract_AllocSrc.End();
 #endif
@@ -5567,22 +5551,19 @@ namespace slash_DTP
             // --- PREPARE FOR FAINT PIXEL SWEEP ---
             byte alphaCutoff = (byte)Mathf.Clamp(alphaThreshold * 255f, 1f, 255f);
 
-            // UNIFIED BURST EXTRACTION
-            // Was a dual editor/release path. Editor's managed loop iterated up to 5M
-            // island pixels reading/writing managedRawPixels (~100ms for huge spawns).
-            // Release path used Burst job with NativeArrays.
-            // Phase 11 collapsed to a single Burst path running ExtractTransformReleaseJob
-            // on rawPixels directly. Phase 34 then removed the editor managedRawPixels
-            // mirror entirely, so rawPixels is now canonical in both editor and release.
+            // Track source and child collider cells in the same extraction pass.
             int totalChunksLogical = chunksX * chunksY;
-            if (!_dirtyChunkBitset.IsCreated || _dirtyChunkBitset.Length < totalChunksLogical)
+            int childColumns = (width + FALLING_CHUNK_PIXEL_DIM - 1) / FALLING_CHUNK_PIXEL_DIM;
+            int childCells = childColumns * ((height + FALLING_CHUNK_PIXEL_DIM - 1) / FALLING_CHUNK_PIXEL_DIM);
+            int flagCount = totalChunksLogical + childCells;
+            if (!_dirtyChunkBitset.IsCreated || _dirtyChunkBitset.Length < flagCount)
             {
                 if (_dirtyChunkBitset.IsCreated) _dirtyChunkBitset.Dispose();
-                _dirtyChunkBitset = new NativeArray<byte>(Mathf.Max(totalChunksLogical, 1024), Allocator.Persistent, NativeArrayOptions.ClearMemory);
+                _dirtyChunkBitset = new NativeArray<byte>(Mathf.Max(flagCount, 1024), Allocator.Persistent, NativeArrayOptions.ClearMemory);
             }
             else
             {
-                new ClearByteArrayJob { arr = _dirtyChunkBitset, length = totalChunksLogical }.Run();
+                new ClearByteArrayJob { arr = _dirtyChunkBitset, length = flagCount }.Run();
             }
 
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -5590,9 +5571,11 @@ namespace slash_DTP
 #endif
             new ExtractTransformReleaseJob
             {
-                islandPixelBuffer = islandPixelBuffer,
+                islandPixelBuffer = sourceIndices,
+                childSolidMap = dt.solidMap,
                 solidMap = solidMap,
                 dirtyChunkBitset = _dirtyChunkBitset,
+                childOffset = totalChunksLogical, childColumns = childColumns,
                 rawPixels = rawPixels,
                 newPixels = newPixels,
                 clearColor = clearColor,
@@ -5604,11 +5587,29 @@ namespace slash_DTP
                 chunkSize = chunkSize,
                 chunksX = chunksX,
             }.Run();
+            if (dt._initialColliderCells == null || dt._initialColliderCells.Length < childCells)
+                dt._initialColliderCells = new byte[childCells];
+            NativeArray<byte>.Copy(_dirtyChunkBitset, totalChunksLogical, dt._initialColliderCells, 0, childCells);
 
+            if (_removals == null || _removals.Length < totalChunksLogical)
+                _removals = new RemovalCell[totalChunksLogical];
+            if (dt._sourceCells == null) dt._sourceCells = new List<int>(8);
+            dt._sourceCells.Clear();
+            dt._spawnSource = this;
+            dt._sourceGeneration = _gridGeneration;
+            dt._spawnFrame = Time.frameCount;
+            dt._holdsCover = IsMainland;
             for (int ci = 0; ci < totalChunksLogical; ci++)
             {
                 if (_dirtyChunkBitset[ci] != 0)
                 {
+                    dt._sourceCells.Add(ci);
+                    if (_removals[ci].since == 0)
+                    {
+                        _removals[ci].since = dt._spawnFrame + 1;
+                        _pendingRemovals++;
+                    }
+                    if (dt._holdsCover) _removals[ci].holds++;
                     FlagChunkDirty(ci);
                     chunkSignatures[ci] = -1; // Sentinel: known dirty, skip hash recompute
                 }
@@ -5663,18 +5664,6 @@ namespace slash_DTP
             // to dirty the visual chunks for the AABB (covers ghost-sweep changes too).
             BatchDirtyVisualChunksRect(islandMinX, islandMaxX, islandMinY, islandMaxY);
 
-            // --- DEFERRED PHYSICS ACTIVATION ---
-            // ALWAYS defer (was IsMainland-only). Falling-chunk-sourced
-            // sub-island spawns also use multi-chunk grids and need the same
-            // gating until their own chunks are rebuilt. The pp.check loop in
-            // LateUpdate waits for both the spawner's spawn-area chunks AND the
-            // new chunk's own chunks to be clean before activating physics.
-            int spawnRcx0 = 0, spawnRcx1 = 0, spawnRcy0 = 0, spawnRcy1 = 0;
-            spawnRcx0 = Mathf.Clamp(islandMinX / chunkSize, 0, chunksX - 1);
-            spawnRcx1 = Mathf.Clamp(islandMaxX / chunkSize, 0, chunksX - 1);
-            spawnRcy0 = Mathf.Clamp(islandMinY / chunkSize, 0, chunksY - 1);
-            spawnRcy1 = Mathf.Clamp(islandMaxY / chunkSize, 0, chunksY - 1);
-
             Vector2 pivotNorm = spriteRend.sprite.pivot / new Vector2(texWidth, texHeight);
             Vector2 spriteWorldSize = new Vector2(texWidth, texHeight) / ppu;
             Vector2 localBL = -Vector2.Scale(spriteWorldSize, pivotNorm);
@@ -5687,7 +5676,21 @@ namespace slash_DTP
             Vector3 ws = transform.lossyScale, ps = fallingObj.transform.parent != null ? fallingObj.transform.parent.lossyScale : Vector3.one;
             fallingObj.transform.localScale = new Vector3(ws.x / ps.x, ws.y / ps.y, ws.z / ps.z);
 
-            // --- THE LIFECYCLE FIX ---
+            // A reused piece must not re-register the previous occupant's shapes.
+            dt._gridGeneration++;
+            dt._pendingRemovals = 0;
+            if (dt._removals != null) System.Array.Clear(dt._removals, 0, dt._removals.Length);
+            dt.dirtyChunksList.Clear();
+            if (dt.chunkObjects != null)
+                foreach (var old in dt.chunkObjects)
+                    if (old != null && old.activeSelf) old.SetActive(false);
+            dt._awaitingSpawn = true;
+            dt._retriedOutline = false;
+            dt._spawnVelocity = _awaitingSpawn ? _spawnVelocity : rb.linearVelocity;
+            dt._spawnSpin = _awaitingSpawn ? _spawnSpin : rb.angularVelocity;
+            if (dt.rb == null) dt.rb = fallingObj.GetComponent<Rigidbody2D>();
+            dt.rb.bodyType = RigidbodyType2D.Static;
+            dt.rb.simulated = true;
             // Activate the object BEFORE assigning the sprite! 
             // This forces Awake() to run, hit the null sprite check, and safely abort 
             // so it doesn't accidentally run the giant Mainland initialization logic!
@@ -5700,21 +5703,16 @@ namespace slash_DTP
 
             // 1. Hand the suitcase to the falling chunk so it unpacks everything automatically!
             dt.ApplyConfig(this.config);
+            // Use the live setting, including runtime changes and pooled reuse.
+            dt.debounceIslandDetection = debounceIslandDetection;
+            dt.chunkInterpolation = chunkInterpolation;
+            dt.adaptiveChunkSimplification = adaptiveChunkSimplification;
 
             // 2. Override ONLY the 2 variables that MUST be different for falling debris
             dt.groundAnchorY = -1;  // Falling chunks should not anchor to ground, might need to set it as null ...
             dt.isMerging = false;
 
-            // Now that Awake() is safely out of the way, we can manually initialize the chunk!
-            // defer the heavy Init work (~5–15ms: ClearByteArrayJob +
-            // PopulateFallingSolidMapJob + CreateChunks + chunk-dirty-flagging)
-            // to dt's next LateUpdate via ProcessPendingInit. Snapshot
-            // islandPixelBuffer (now holding LOCAL indices post-extraction)
-            // because the static buffer is overwritten by next frame's BFS.
-            // BoxCollider2D state still set in frame 0 (cheap, doesn't depend on
-            // Init). dt.tex set so dt's frame-0 LateUpdate ApplyVisuals has a
-            // valid texture to call Apply on. dt.rb fields (mass, gravity,
-            // kinematic, velocity) set below as before — independent of Init.
+            // Defer collider grid setup, keeping box debris immediately visible.
             if (islandPixelCount < 100)
             {
                 BoxCollider2D box = fallingObj.GetComponent<BoxCollider2D>();
@@ -5728,10 +5726,7 @@ namespace slash_DTP
                 if (box != null) box.enabled = false;
             }
 
-            // stage the Init work for next LateUpdate.
-            if (dt._pendingInitSnapshot.IsCreated) dt._pendingInitSnapshot.Dispose();
-            dt._pendingInitSnapshot = new NativeArray<int>(islandPixelCount, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            NativeArray<int>.Copy(islandPixelBuffer, 0, dt._pendingInitSnapshot, 0, islandPixelCount);
+            // Only scalar metadata crosses the deferred initialization boundary.
             dt._pendingInitPixelCount = islandPixelCount;
             dt._pendingInitWidth = width;
             dt._pendingInitHeight = height;
@@ -5741,34 +5736,20 @@ namespace slash_DTP
             // so any frame-0 ApplyVisuals call on dt has a non-null texture.
             dt.tex = fallingTex;
 
-            dt.rb.mass = islandPixelCount * massPerPixel;
-            dt.rb.gravityScale = Mathf.Clamp(islandPixelCount * gravityPerPixel, minChunkGravity, maxChunkGravity);
-
-            // Ensure the falling chunk is immediately dynamic so it falls!
-            dt.rb.bodyType = RigidbodyType2D.Dynamic;
-
-            if (this.rb != null)
+            // A completed flood extracts BEFORE this frame's pending erases run.
+            // The child owns those pixels now. Queue overlapping stamps on it too;
+            // its LateUpdate finishes collider setup before consuming the queue.
+            if (dt.canDig && !dt._pendingInitIsBoxDebris)
             {
-                dt.rb.linearVelocity = this.rb.linearVelocity;
-                dt.rb.angularVelocity = this.rb.angularVelocity;
+                for (int i = 0; i < pendingDamage.Count; i++)
+                {
+                    var stamp = pendingDamage[i];
+                    dt.QueueSegment(stamp.pos, stamp.pos, stamp.radius, 1f, 2, true);
+                }
             }
 
-            // --- DEFERRED PHYSICS ACTIVATION ---
-            // ALWAYS defer. Mainland-sourced spawns wait for mainland's
-            // spawn-area chunks to be rebuilt; falling-chunk-sourced sub-islands
-            // wait for the spawner's chunks. In both cases the new chunk's OWN
-            // chunks (multi-chunk grid) are also gated by the pp.check extension.
-            // safetyFrames=30 caps wait time at ~0.5s in case rebuilds are blocked.
-            dt.rb.simulated = false;
-            pendingPhysicsActivations.Add(new PendingPhysicsActivation
-            {
-                dt = dt,
-                rcx0 = spawnRcx0,
-                rcx1 = spawnRcx1,
-                rcy0 = spawnRcy0,
-                rcy1 = spawnRcy1,
-                safetyFrames = 30
-            });
+            dt.rb.mass = islandPixelCount * massPerPixel;
+            dt.rb.gravityScale = Mathf.Clamp(islandPixelCount * gravityPerPixel, minChunkGravity, maxChunkGravity);
 
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             s_pmExtract_SpawnInstance.End();
@@ -5788,18 +5769,20 @@ namespace slash_DTP
 
             // CHUNK RECYCLING
             // ZERO-GC ARRAY RECYCLING
+            // A recreated grid cannot consume indices from a previous layout.
+            dirtyChunksList.Clear();
             int newSize = chunksX * chunksY;
             GameObject[] oldChunks = chunkObjects;
 
             // Only allocate new memory if the pooled arrays are too small!
             if (chunkObjects == null || chunkObjects.Length < newSize ||
-                isChunkDirty == null || isChunkDirty.Length < newSize ||
+                _colliderWork == null || _colliderWork.Length < newSize ||
                 chunkSignatures == null || chunkSignatures.Length < newSize)
             { // <-- Added bounds check!
 
                 chunkObjects = new GameObject[newSize];
                 chunkColliders = new PolygonCollider2D[newSize]; // Phase 22
-                isChunkDirty = new bool[newSize];
+                _colliderWork = new ColliderWork[newSize];
                 chunkSignatures = new int[newSize]; // <-- The missing allocation!
                                                     // per-path signatures. Sized by MAX_PATHS_PER_CHUNK.
                 chunkPathSignatures = new int[newSize * MAX_PATHS_PER_CHUNK];
@@ -5808,7 +5791,7 @@ namespace slash_DTP
             else
             {
                 // If they are big enough, just wipe them clean!
-                System.Array.Clear(isChunkDirty, 0, newSize);
+                System.Array.Clear(_colliderWork, 0, newSize);
                 System.Array.Clear(chunkSignatures, 0, newSize);
                 // ensure collider cache has room (parallel to chunkObjects).
                 if (chunkColliders == null || chunkColliders.Length < newSize)
@@ -6018,6 +6001,98 @@ namespace slash_DTP
             return _sigResult[0];
         }
 
+        // Shared by both upload paths. Inspect only changed outlines after RDP.
+        // Keep the original path hash so a cache hit skips this pass as well.
+        private const int OutlineFloor = 48;
+        private bool CanSimplifyDetachedPath(int pathCount, int count)
+        {
+            return adaptiveChunkSimplification && !IsMainland && !_retriedOutline &&
+                   pathCount == 1 && count > OutlineFloor && simplifyTolerance > 0f;
+        }
+
+        private void UploadColliderPath(PolygonCollider2D collider, int index, bool simplify, float cell, float minArea)
+        {
+            var path = _setPathList;
+            int count = path.Count;
+            if (simplify) SimplifyDetachedPath(path, cell, minArea);
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            if (path.Count < count)
+            {
+                using (s_pmReduced.Auto()) collider.SetPath(index, path);
+                return;
+            }
+#endif
+            collider.SetPath(index, path);
+        }
+
+        private void SimplifyDetachedPath(List<Vector2> path, float cell, float minArea)
+        {
+            int count = path.Count;
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            using var scope = s_pmAdaptive.Auto();
+#endif
+            // All coordinates are local to one collider grid cell. Keep its seams
+            // and thin outlines intact. Only trim convex tips, never fill a notch.
+            float area2 = 0f;
+            Vector2 prev = path[count - 1];
+            for (int i = 0; i < count; i++)
+            {
+                Vector2 p = path[i];
+                area2 += prev.x * p.y - prev.y * p.x;
+                prev = p;
+            }
+            float size = Mathf.Abs(area2);
+            float remaining = Mathf.Min(size * 0.02f, size - 2f * minArea);
+            if (remaining <= 0f || size < 1024f * cell * cell) return;
+
+            float limit = cell * Mathf.Min(1.5f, simplifyTolerance * 1.5f);
+            float far = chunkSize / ppu - cell;
+            // Bound the extra main-thread work even for adversarial outlines.
+            int checks = 8192;
+            for (int i = 1; i + 1 < path.Count && path.Count > OutlineFloor; i++)
+            {
+                Vector2 a = path[i - 1], b = path[i], c = path[i + 1];
+                if (b.x <= cell || b.y <= cell || b.x >= far || b.y >= far) continue;
+                Vector2 ab = b - a, bc = c - b, ac = c - a;
+                if (ab.x * bc.x + ab.y * bc.y <= 0f) continue;
+                float turn = ab.x * bc.y - ab.y * bc.x;
+                float cost = Mathf.Abs(turn);
+                if (turn * area2 < 0f || cost > remaining ||
+                    cost * cost > limit * limit * (ac.x * ac.x + ac.y * ac.y)) continue;
+
+                // Reject a shortcut if another edge could pass through its triangle.
+                // The adjacent edges meet the chord at its endpoints.
+                if (checks < path.Count) break;
+                checks -= path.Count;
+                if (!ClearTip(path, i, a, b, c)) continue;
+                path.RemoveAt(i);
+                remaining -= cost;
+                // The loop increment skips the retained endpoint, so shortcuts
+                // never compound their distance error.
+            }
+        }
+
+        private static bool ClearTip(List<Vector2> path, int i, Vector2 a, Vector2 b, Vector2 c)
+        {
+            float x0 = Mathf.Min(a.x, Mathf.Min(b.x, c.x)), x1 = Mathf.Max(a.x, Mathf.Max(b.x, c.x));
+            float y0 = Mathf.Min(a.y, Mathf.Min(b.y, c.y)), y1 = Mathf.Max(a.y, Mathf.Max(b.y, c.y));
+            for (int j = 0; j < path.Count; j++)
+            {
+                int k = j + 1 == path.Count ? 0 : j + 1;
+                if (j == i - 1 || j == i) continue;
+                Vector2 p = path[j], q = path[k];
+                // For the two incident edges, check only the opposite vertex.
+                if (k == i - 1) q = p;
+                if (j == i + 1) p = q;
+                if ((p.x < x0 && q.x < x0) || (p.x > x1 && q.x > x1) ||
+                    (p.y < y0 && q.y < y0) || (p.y > y1 && q.y > y1)) continue;
+                return false;
+            }
+            return true;
+        }
+
         // Apply parallel rebuild result to PolygonCollider2D.
         // Reads per-slot simplified contours from the parallel job's output buffers
         // (simplVertsBuffersB / simplSpansBuffersB sliced by slot) and runs the same
@@ -6043,7 +6118,7 @@ namespace slash_DTP
                 _pathFilterArea = new float[Mathf.Max(rawSpanCount, 64)];
                 _pathFilterIdx = new int[Mathf.Max(rawSpanCount, 64)];
             }
-            float minAreaWorld = minContourAreaPxSqr / (ppu * ppu);
+            float minAreaWorld = _retriedOutline ? 0f : minContourAreaPxSqr / (ppu * ppu);
             int validCount = 0;
             for (int i = 0; i < rawSpanCount; i++)
             {
@@ -6129,6 +6204,9 @@ namespace slash_DTP
                     hash = (hash ^ Unity.Mathematics.math.asint(p.y)) * 16777619;
                 }
                 hash ^= sLen;
+                // A second contour can change eligibility even if this path is identical.
+                bool simplify = CanSimplifyDetachedPath(rawSpanCount, sLen);
+                if (simplify) hash = ~hash;
                 if (hash == 0) hash = 1;
 
                 if (i < prevPathCount && chunkPathSignatures[pathSigBase + i] == hash)
@@ -6139,7 +6217,7 @@ namespace slash_DTP
                 _setPathList.Clear();
                 if (_setPathList.Capacity < sLen) _setPathList.Capacity = sLen;
                 for (int v = 0; v < sLen; v++) _setPathList.Add(simplVertsBuffersB[vertBase + sStart + v]);
-                pc.SetPath(i, _setPathList);
+                UploadColliderPath(pc, i, simplify, physicsStepForRebuild / ppu, minAreaWorld);
                 chunkPathSignatures[pathSigBase + i] = hash;
             }
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -6243,7 +6321,7 @@ namespace slash_DTP
                 _pathFilterIdx = new int[Mathf.Max(rawSpanCount, 64)];
             }
             // Convert pixel-area threshold to world-area (verts are world-space).
-            float minAreaWorld = minContourAreaPxSqr / (ppu * ppu);
+            float minAreaWorld = _retriedOutline ? 0f : minContourAreaPxSqr / (ppu * ppu);
             int validCount = 0;
             for (int i = 0; i < rawSpanCount; i++)
             {
@@ -6334,6 +6412,9 @@ namespace slash_DTP
                 }
                 // Mix sLen so paths of different length but same prefix differ.
                 hash ^= sLen;
+                // A second contour can change eligibility even if this path is identical.
+                bool simplify = CanSimplifyDetachedPath(rawSpanCount, sLen);
+                if (simplify) hash = ~hash;
                 // Avoid 0 sentinel collision.
                 if (hash == 0) hash = 1;
 
@@ -6346,7 +6427,7 @@ namespace slash_DTP
                 _setPathList.Clear();
                 if (_setPathList.Capacity < sLen) _setPathList.Capacity = sLen;
                 for (int v = 0; v < sLen; v++) _setPathList.Add(simplifiedVertsNative[sStart + v]);
-                pc.SetPath(i, _setPathList);
+                UploadColliderPath(pc, i, simplify, pixToWorld, minAreaWorld);
                 chunkPathSignatures[pathSigBase + i] = hash;
             }
 
@@ -6383,18 +6464,15 @@ namespace slash_DTP
 
             return y * packStride + x;
         }
-        private void FlagChunkDirty(int idx)
+        private void FlagChunkDirty(int idx, ColliderWork work = ColliderWork.Dirty)
         {
-            // --- THE TITANIUM SHIELD ---
-            // Silently abort if the arrays aren't allocated or the index is completely out of bounds.
-            if (isChunkDirty == null || idx < 0 || idx >= isChunkDirty.Length) return;
-
-            if (!isChunkDirty[idx])
-            {
-                isChunkDirty[idx] = true;
-                dirtyChunksList.Add(idx);
-            }
+            // Pooled arrays may be larger than the active grid.
+            if (_colliderWork == null || (uint)idx >= (uint)(chunksX * chunksY)) return;
+            if (_colliderWork[idx] == ColliderWork.Clean) dirtyChunksList.Add(idx);
+            // A later dig must never demote an outstanding weld.
+            if (_colliderWork[idx] != ColliderWork.Weld) _colliderWork[idx] = work;
         }
+
         private void FlagVisualDirty(int vIdx)
         {
             if (!isVisualDirty[vIdx])
@@ -6518,4 +6596,61 @@ namespace slash_DTP
     }
 
     public class ChunkRef : MonoBehaviour { public DestructibleTerrain owner; }
+
+    // Keep the serialized fields here so the optional preset asset can be omitted.
+    public abstract class TerrainPresetBase : ScriptableObject
+    {
+        [Tooltip("Texture long side (px) at which these values apply 1:1. 1920 = 1080p; ratio = textureLongSide / this.")]
+        public int referenceResolution = 1920;
+
+        [Header("Chunk")]
+        public int chunkSize = 128;              // scales x linear (pow2)
+        public float alphaThreshold = 0.1f;
+        public float simplifyTolerance = 1f;
+
+        [Header("Destruction")]
+        public float eraseRadius = 0.3f;
+        public bool canDig = true;
+        public int maxPhysicsPixels = 100000;    // scales x area
+        public bool anchorToSideBorders = false;
+        public bool anchorWholeBody = false;
+
+        [Header("Visual FX")]
+        public Color32 aftermathColor = new Color32(0, 0, 0, 255);
+        public int aftermathThickness = 3;       // scales x linear
+        [Range(0f, 1f)] public float particleSpawnChance = 0.05f;
+        public bool enableDebrisParticles = false;
+
+        [Header("Physics")]
+        public int groundAnchorY = 0;
+        public float massPerPixel = 1e-06f;      // scales / area
+        public float gravityPerPixel = 0.0002f;  // scales / area
+        public float minChunkGravity = 1f;
+        public float maxChunkGravity = 5f;
+        public bool enableIslandFalling = true;
+        public bool enableImpactWelding = true;
+        public bool destroyOffscreenChunks = false;
+        public int minimumPhysicsPixels = 500;   // scales x area
+
+        [Header("Impact & Welding")]
+        public float minMergeVelocity = 5f;
+        public float minEmbedVelocity = 5f;
+        public float embedMultiplier = 0.05f;
+        public int maxEmbedPixels = 20;          // scales x area
+        public float mergeDuration = 0.25f;
+        public float maxMergeAngle = 45f;
+        public float smashVelocity = 15f;
+
+        [Header("Visual Chunks / Performance")]
+        public int visualChunkSize = 256;        // scales x linear (pow2)
+        public int maxRebuildsPerFrame = 16;
+        public float rebuildBudgetMs = 4f;
+        public float visualsBudgetMs = 3f;
+        public float mainlandSimplifyTolerance = 0.5f;
+        public bool enableGhostSweep = true;
+        public float sleepIdleSeconds = 3f;
+        public float sleepWakeRadius = 5f;
+        public int maxVisualsPerFrame = 8;
+        public float minContourAreaPxSqr = 256f; // scales x area
+    }
 }

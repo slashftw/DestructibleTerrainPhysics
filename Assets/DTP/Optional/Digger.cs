@@ -5,7 +5,7 @@ namespace slash_DTP
 {
     /// <summary>
     /// Demo digger that bridges <see cref="InputManager"/> input to
-    /// <see cref="DestructibleTerrain.EraseCircle"/>. Attach to any GameObject
+    /// <see cref="DestructibleTerrain.DigAcrossTerrains"/>. Attach to any GameObject
     /// in the scene.
     ///
     /// Behaviour:
@@ -35,6 +35,15 @@ namespace slash_DTP
                  "If false, digs once per press (tap-to-dig).")]
         public bool continuous = true;
 
+        [Tooltip("Fill gaps between pointer samples during a continuous dig.")]
+        public bool interpolateDig = true;
+
+        [Tooltip("Spacing as a fraction of the brush radius. Smaller values smooth the cut at the cost of more erases.")]
+        [Range(0.05f, 1f)] public float stampSpacing = 0.5f;
+
+        [Tooltip("Limit erases per frame. Very fast swipes widen intermediate stamps to stay connected.")]
+        [Range(2, 128)] public int maxStampsPerFrame = 24;
+
         [Tooltip("Min world-space distance the pointer must move between successive " +
                  "digs in continuous mode. Prevents thrash when holding still.")]
         [Min(0f)]
@@ -43,13 +52,11 @@ namespace slash_DTP
         [Tooltip("If true, suppresses digs when the pointer is over a UI element.")]
         public bool ignoreOverUI = true;
 
-        static readonly Vector2 NullPos = new Vector2(-9999f, -9999f);
-        Vector2 _lastDigPos = NullPos;
-        // Terrain latched for the duration of a held stroke. Prevents a momentary
-        // gap (pointer over a hole/edge) from flipping the dig to another terrain,
-        // which would starve this terrain's detection debounce and re-introduce
-        // mid-stroke "seam" bands.
-        DestructibleTerrain _strokeTarget;
+        Vector2 _lastDigPos;
+        bool _hasLastPoint;
+        float _strokeRadius;
+
+        void OnDisable() => _hasLastPoint = false;
 
         void Start()
         {
@@ -59,50 +66,34 @@ namespace slash_DTP
 
         void Update()
         {
-            if (cam == null || InputManager.Instance == null) return;
-
-            bool active = continuous
-                ? InputManager.Instance.PointerHeld
-                : InputManager.Instance.PointerPressed;
-
-            if (!active)
+            var input = InputManager.Instance;
+            if (cam == null || input == null ||
+                !(continuous ? input.PointerHeld : input.PointerPressed) ||
+                (ignoreOverUI && IsPointerOverUI()))
             {
-                _lastDigPos = NullPos;
-                _strokeTarget = null;
+                _hasLastPoint = false;
                 return;
             }
 
-            if (ignoreOverUI && IsPointerOverUI())
-            {
-                _lastDigPos = NullPos;
+            if (!continuous || input.PointerPressed) _hasLastPoint = false;
+            Vector2 world2D = input.PointerWorldPosition(cam);
+            if (_hasLastPoint && (world2D - _lastDigPos).sqrMagnitude < moveThreshold * moveThreshold)
                 return;
-            }
 
-            Vector2 world2D = InputManager.Instance.PointerWorldPosition(cam);
-
-            // Move-threshold gate: skip the EraseCircle call entirely if the
-            // pointer hasn't moved enough since the last successful dig. Cheap
-            // squared-distance check avoids the per-frame redundant work that
-            // would otherwise hit the chunk rebuild pipeline.
-            if (continuous &&
-                Vector2.SqrMagnitude(world2D - _lastDigPos) < (moveThreshold * moveThreshold))
+            // Pick a brush size once. A collider change or a gap in the cut
+            // must not restart interpolation or redirect the stroke.
+            if (!_hasLastPoint)
             {
-                return;
+                var source = InputManager.TerrainUnderPointer(world2D);
+                if (source == null) source = terrain;
+                if (source == null) return;
+                _strokeRadius = source.eraseRadius;
             }
 
-            // Dig the terrain under the pointer; over a gap/edge (no terrain) keep
-            // digging the last real one so its detection debounce stays warm —
-            // kills mid-stroke "seam" bands without ever stranding another terrain.
-            // Falls back to the assigned terrain only until the first real hit.
-            DestructibleTerrain hit = InputManager.TerrainUnderPointer(world2D);
-            if (hit != null) _strokeTarget = hit;
-            DestructibleTerrain target = _strokeTarget != null ? _strokeTarget : terrain;
-
-            if (target != null && target.canDig)
-            {
-                target.EraseCircle(world2D, target.eraseRadius);
-                _lastDigPos = world2D;
-            }
+            Vector2 from = _hasLastPoint && interpolateDig ? _lastDigPos : world2D;
+            DestructibleTerrain.DigAcrossTerrains(from, world2D, _strokeRadius, stampSpacing, maxStampsPerFrame);
+            _lastDigPos = world2D;
+            _hasLastPoint = continuous;
         }
 
         static bool IsPointerOverUI()

@@ -1,14 +1,14 @@
 # DestructibleTerrainPhysics
 
-A 2D destructible terrain system with physics built in Unity engine, highly customisable script parameters, works with any sprite or texture.
+DTP is a sprite deformation system with physics built for Unity 2D, highly customisable script parameters, works with any sprite or texture.
 
-![Per-pixel destructible terrain demo](docs/demo-4k.gif)
+![Digging and detaching pieces on a large terrain](docs/DTP_Showcase1.gif)
 
-Above GIF is a little showcase including a ~4K texture / map, the FPS doesn’t drop even on heavy digging scenarios, however a few spikes do occur occasionally, also note that this was the editor view and the build performance may be much better. You can also check the Mobile play (stress) test on the [Clips Folder](docs/) folder.
+*Terrain digging on a 7040 × 4608 uncompressed texture (@123.8 MB).*
 
-## Setup
+## Quick start
 
-![Basic Setup demo](docs/DTP_TutorialClip0.gif)
+![Creating a demo terrain in Unity](docs/DTP_TutorialClip0.gif)
 
 **In an existing Project** :
 
@@ -17,7 +17,7 @@ Above GIF is a little showcase including a ~4K texture / map, the FPS doesn’t 
 
 *Use the **EraseCircle(worldPosition, eraseRadius)** API for the dig operations.*
 
-*Erases are **queued and batched** once per frame (BFS detection and collider/visual rebuilds run once per frame regardless of how many calls you make), so you can call it freely.*
+*Erases are **queued and batched** once per frame (BFS detection and collider/visual rebuilds run once per frame regardless of how many calls you make, though they may span across multiple frames), so you can call it freely.*
 
 *For pointer-driven digging, `InputManager` gives you the world-space position and the terrain under the cursor / touch, so you call the API directly **without** the `Digger` gameobject.*
 
@@ -28,36 +28,31 @@ Above GIF is a little showcase including a ~4K texture / map, the FPS doesn’t 
 
 *This will create a demo 4k texture and a Digger gameobject which bridges the Inputs to the EraseCircle(worldPosition, eraseRadius) API from the DestructibleTerrain.cs script.*
 
+**See the [DTP API reference](docs/DTP-API.md) for terrain methods, configs, and input helpers.**
+
 **Notes** :
 
-- The core script is called "DestructibleTerrain.cs" located in ![Core Script](Assets/DTP/DestructibleTerrain.cs).
+- The core script is called [DestructibleTerrain.cs](Assets/DTP/DestructibleTerrain.cs).
 - Change the terrain by simply drag n' dropping the desired sprite / image onto the SpriteRenderer component of the Destructible Terrain gameobject.
-- If the whole Texture falls on interact then make sure to adjust the variables in the inspector, especially the Max Physics Pixels, the default values are set for a 4096x4096 @ 64MB texture, so make sure to play around with them.
+- If the whole Texture falls upon interaction then make sure to adjust the variable `Max Physics Pixels` or the `Anchors`, the default values are set for a 4096x4096 @ 64MB uncompressed texture, so make sure to play around with them.
 - Pointer digging should work in both the Game view and the Simulator view, if it doesn't then try changing the settings on **Window > Analysis > Input Debugger then Options > Simulate Touch input from Mouse or Pen**.
 - You can assign your own Particle System asset for the debri particles.
-- If you don't want the whole island to fall while having `MaxPhysicsPixels` set to a high number, adjust the `Ground Anchor Y`'s value or simply enable the Anchor checks in the inspector.
-- Most of the settings work but some of them may be semi-functional, i will fix them, later ...
-
-## Known Issues
-
-- Actively falling chunks cause the other pieces of chunks falling onto them to *phase* through, when a carved-off chunk’s linear velocity is near zero, the falling pieces *noclip* through them upto a certain depth.
 
 ## Requirements
 
-- Unity 2021 LTS + | Developed with Unity 6000.4.6f1
+- Unity 6 + | Developed with Unity 6000.4.6f1 and 6000.7x
 - **URP (2D)**.
 - Packages (installed by default in the URP 2D template): `com.unity.inputsystem`, `com.unity.burst`, `com.unity.collections`, `com.unity.mathematics`.
-- **Active Input Handling** set to the new Input System Package (or Both).
 
 
+## Support
 
-Leave a ⭐ if you found it helpful !
-Feel free to use the script in your games. Attribution welcomed !
+**Leave a [⭐](https://github.com/slashftw/DestructibleTerrainPhysics) if you found it helpful !**
+Feel free to use the system in your games. Attribution welcomed !
 
-## Support me
+If this project has been useful to you, consider [supporting](https://ko-fi.com/harshkarma) its development.
 
-If this project has been useful to you, consider supporting its development.
-https://ko-fi.com/harshkarma
+And if you want a more performant, structured and more production capable asset, with built-in features like *Fracture*, *Impact* and *Melting physics*, then consider the [Unity Asset Store version of DTP](https://assetstore.unity.com/packages/tools/sprite-management/dtp-destructible-terrain-physics-432856).
 
 ## License
 
